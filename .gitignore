@@ -3,3 +3,4 @@ node_modules/
 .tmp/
 packages/core/CHANGELOG.md
 .pi/openai-codex-images/
+.worktrees/
