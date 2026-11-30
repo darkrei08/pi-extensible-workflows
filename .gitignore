@@ -4,3 +4,4 @@ node_modules/
 packages/core/CHANGELOG.md
 .pi/openai-codex-images/
 .worktrees/
+graphify-out/
