@@ -49,6 +49,7 @@ export interface PiResourceInspection {
 import type { AgentPreparation, AgentPreparationContext, PreparedAgentConfiguration, RegisteredAgentPreparationHook, AgentAccounting, AgentActivity, AgentContinuity, AgentIdentity, AgentResourceInspection, AgentResourcePolicy, AgentResourceSelectors, AgentResourceSelectorSources, AgentSetup, AgentSetupSummary, AgentTransport, AgentTransportContext, ContextFileScope, GovernedChildBrief, JsonSchema, JsonValue, LiveSessionHandoff, ModelSpec, PiRuntimeLaunchInfo, PreparedAgentSession, RegisteredAgentSetupHook, SessionInput, WorkflowAgentMessage, WorkflowAgentSession, WorkflowAgentSessionEvent, WorkflowAgentSessionReference, WorkflowAgentSessionState, WorkflowAgentSessionStats, WorkflowAgentTurnResult, WorkflowExtensionSettings, WorkflowExtensionSettingsValidatorContext, WorkflowRunContext, WorkflowSessionStartEvent } from "./types.js";
 import { SerialLane, assertModelThinking, byPriorityThenName, deepFreeze, errorCode, errorText, jsonObject, jsonValue, object, physicalModel, resolveModelReference, resourcePatternHasMagic, selectResourcesByLayers, modelCapability, unmatchedResourcePatterns } from "./utils.js";
 import { SETTLED_AGENT_STATES, WorkflowError, isContextFileScope, zeroAccounting, type AgentState, type WorkflowErrorCode } from "./types.js";
+import { AgentAdmissionController, type AdmissionFootprintClass, type AdmissionReservation } from "./agent-admission.js";
 import { createLiveSessionHandoff } from "./session-handoff.js";
 import { createToolTimingExtension } from "./tool-timing.js";
 import { isEmptyAbortedAssistant, normalizePiMessage, normalizePiSessionEvent, runtimeProgressToAgentProgress } from "./pi-runtime-adapter.js";
@@ -1398,6 +1399,8 @@ export interface ScheduledAgentOptions {
   projectTrusted?: boolean;
   configuration?: PreparedAgentConfiguration;
   inheritedExcludeTools?: readonly string[];
+  /** Admission-control footprint estimate class; defaults to the admission controller's class. */
+  footprintClass?: AdmissionFootprintClass;
 }
 
 export type ScheduledAgentResult =
@@ -1441,6 +1444,10 @@ type ScheduledNode = {
   steer?: (message: string) => void | Promise<void>;
   /** Children spawned so far per label; numbers the occurrence of each child's own identity. */
   childOccurrences?: Map<string, number>;
+  admissionDeferred?: boolean;
+  admissionReservation?: AdmissionReservation | undefined;
+  admissionTimer?: ReturnType<typeof setInterval> | undefined;
+  enqueuedAtS?: number;
 };
 
 type ScheduledRun = { limit: number; beforeLaunch?: () => void; extensionSettings?: Readonly<WorkflowExtensionSettings> | undefined; logical: number; active: number; nextIndex: number; queue: Array<{ node?: ScheduledNode; start: () => void }> };
@@ -1478,10 +1485,13 @@ export class FairAgentScheduler {
   #active = 0;
   #nextId = 0;
   #persistence = Promise.resolve();
+  #admissionRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly #admission: AgentAdmissionController | undefined;
   readonly #persistenceErrors = new Map<string, Error>();
 
-  constructor(private readonly runner: ScheduledAgentRunner, readonly sessionLimit = 16, private readonly writeOwnership?: OwnershipWriter) {
+  constructor(private readonly runner: ScheduledAgentRunner, readonly sessionLimit = 16, private readonly writeOwnership?: OwnershipWriter, admission?: AgentAdmissionController) {
     if (!Number.isInteger(sessionLimit) || sessionLimit < 1 || sessionLimit > 16) throw new WorkflowError("INVALID_SETTINGS", "Session concurrency must be an integer from 1 to 16");
+    this.#admission = admission;
   }
 
   addRun(runId: string, limit = 8, beforeLaunch?: () => void, extensionSettings?: Readonly<WorkflowExtensionSettings>): void {
@@ -1531,9 +1541,9 @@ export class FairAgentScheduler {
     const promise = new Promise<ScheduledAgentResult>((resolve) => { resolveResult = resolve; });
     let resolveCompletion: () => void = () => undefined;
     const completion = new Promise<void>((resolve) => { resolveCompletion = resolve; });
-    const node: ScheduledNode = { id, runId, ...(parentId ? { parentId } : {}), prompt, options: effective, children: new Set<string>(), collected: false, collecting: false, resultQueue: Promise.resolve(), state: "queued", controller: new AbortController(), promise, resolve: resolveResult, completion, resolveCompletion, task: async () => undefined, restored: false };
+    const node: ScheduledNode = { id, runId, ...(parentId ? { parentId } : {}), prompt, options: effective, children: new Set<string>(), collected: false, collecting: false, resultQueue: Promise.resolve(), state: "queued", controller: new AbortController(), promise, resolve: resolveResult, completion, resolveCompletion, task: async () => undefined, restored: false, enqueuedAtS: this.#admission?.nowS() ?? Date.now() / 1000 };
     node.task = async () => {
-      if (node.controller.signal.aborted) { this.#release(node.runId); return; }
+      if (node.controller.signal.aborted) { this.#releaseAdmission(node); this.#release(node.runId); return; }
       node.state = "running";
       this.#persist(runId);
       try {
@@ -1628,6 +1638,7 @@ export class FairAgentScheduler {
     if (!run) return;
     const nodes = [...this.#nodes.values()].filter((node) => node.runId === runId);
     if (run.active > 0 || nodes.some(({ state }) => !SETTLED_AGENT_STATES.has(state))) throw new WorkflowError("INTERNAL_ERROR", `Cannot remove active scheduler run: ${runId}`);
+    for (const node of nodes) this.#releaseAdmission(node);
     for (const { id } of nodes) this.#nodes.delete(id);
     this.#runs.delete(runId);
     const index = this.#runOrder.indexOf(runId);
@@ -1689,6 +1700,12 @@ export class FairAgentScheduler {
       const node: ScheduledNode = { id: record.id, runId, ...(record.parentId ? { parentId: record.parentId } : {}), ...(record.prompt === undefined ? {} : { prompt: record.prompt }), options: this.#inherit(run, undefined, record.options), children: new Set(), collected: false, collecting: false, resultQueue: Promise.resolve(), state: record.state, controller: new AbortController(), promise, resolve: resolveResult, completion, resolveCompletion, task: async () => undefined, restored: true };
       this.#nodes.set(node.id, node);
       run.logical += 1;
+      // A restored non-settled agent keeps its footprint reserved until it settles;
+      // settled restored agents need no reservation (recovery re-runs them as new spawns).
+      if (this.#admission && !SETTLED_AGENT_STATES.has(record.state)) {
+        const recovered = this.#admission.reserveRecovered(node.id, record.options.footprintClass ?? this.#admission.defaultFootprintClass);
+        if (recovered) node.admissionReservation = recovered;
+      }
       this.#nextId = Math.max(this.#nextId, Number(node.id.slice(node.id.lastIndexOf(":") + 1)) || 0);
       if (record.state === "completed") { resolveResult({ id: node.id, ok: true, value: null }); resolveCompletion(); }
       else if (record.state === "failed" || record.state === "cancelled") { resolveResult({ id: node.id, ok: false, error: { code: record.state === "cancelled" ? "CANCELLED" : "AGENT_FAILED", message: `Persisted agent ${record.state}` } }); resolveCompletion(); }
@@ -1726,23 +1743,70 @@ export class FairAgentScheduler {
   #enqueue(runId: string, node: ScheduledNode | undefined, start: () => void): void { this.#runs.get(runId)?.queue.push({ ...(node ? { node } : {}), start }); this.#dispatch(); }
 
   #dispatch(): void {
+    const deferredRuns = new Set<string>();
     while (this.#active < this.sessionLimit && this.#runOrder.length) {
       let selected: string | undefined;
       for (let checked = 0; checked < this.#runOrder.length; checked += 1) {
         const index = (this.#cursor + checked) % this.#runOrder.length;
         const id = this.#runOrder[index];
         const run = id ? this.#runs.get(id) : undefined;
-        if (id && run && run.active < run.limit && run.queue.length) { selected = id; this.#cursor = (index + 1) % this.#runOrder.length; break; }
+        if (id && run && !deferredRuns.has(id) && run.active < run.limit && run.queue.length) { selected = id; this.#cursor = (index + 1) % this.#runOrder.length; break; }
       }
       if (!selected) return;
       const run = this.#runs.get(selected) as ScheduledRun;
       const item = run.queue.shift() as { node?: ScheduledNode; start: () => void };
       if (item.node) {
+        // Check-and-reserve is one synchronous step here, before beforeLaunch/start: no await
+        // between the admission decision and the reservation, so parallel spawns cannot both
+        // pass against the same headroom. A budget throw after reserving releases immediately.
+        const admission = this.#admission;
+        if (admission && admission.mode !== "off") {
+          const nowS = admission.nowS();
+          const verdict = admission.evaluate({
+            agentId: item.node.id,
+            footprintClass: item.node.options.footprintClass ?? admission.defaultFootprintClass,
+            nowS,
+            activeAgents: this.#active,
+            queuedRequests: [...this.#runs.values()].reduce((total, r) => total + r.queue.length, 0),
+            waitS: Math.max(0, nowS - (item.node.enqueuedAtS ?? nowS)),
+            alreadyQueued: item.node.admissionDeferred === true,
+          });
+          admission.logDecision(verdict, { agentId: item.node.id, runId: item.node.runId, nowS });
+          if (verdict.decision === "defer") {
+            item.node.admissionDeferred = true;
+            run.queue.unshift(item);
+            deferredRuns.add(selected);
+            this.#scheduleAdmissionRetry(verdict.retryAfterMs ?? admission.retryDelayMs);
+            continue;
+          }
+          if (verdict.decision === "reject") {
+            this.#settle(item.node, { id: item.node.id, ok: false, error: { code: "ADMISSION_REJECTED", message: `admission-rejected: ${verdict.reason}` } });
+            continue;
+          }
+          if (verdict.reservation) {
+            item.node.admissionReservation = verdict.reservation;
+            const nodeId = item.node.id;
+            const timer = setInterval(() => admission.heartbeat(nodeId), 60_000);
+            timer.unref();
+            item.node.admissionTimer = timer;
+          }
+        }
         try { run.beforeLaunch?.(); }
-        catch (error) { this.#settle(item.node, { id: item.node.id, ok: false, error: { code: scheduledErrorCode(error, item.node.controller.signal.aborted), message: errorText(error) } }); continue; }
+        catch (error) { this.#releaseAdmission(item.node); this.#settle(item.node, { id: item.node.id, ok: false, error: { code: scheduledErrorCode(error, item.node.controller.signal.aborted), message: errorText(error) } }); continue; }
       }
       run.active += 1; this.#active += 1; item.start();
     }
+  }
+
+  #scheduleAdmissionRetry(delayMs: number): void {
+    // Not unref'd: a deferred node is pending work the loop must keep alive to re-evaluate.
+    if (this.#admissionRetryTimer) return;
+    this.#admissionRetryTimer = setTimeout(() => { this.#admissionRetryTimer = undefined; this.#dispatch(); }, Math.max(0, delayMs));
+  }
+
+  #releaseAdmission(node: ScheduledNode): void {
+    if (node.admissionTimer) { clearInterval(node.admissionTimer); node.admissionTimer = undefined; }
+    if (node.admissionReservation) { this.#admission?.release(node.id); node.admissionReservation = undefined; }
   }
 
   #release(runId: string): void {
@@ -1752,6 +1816,7 @@ export class FairAgentScheduler {
 
   #settle(node: ScheduledNode, result: ScheduledAgentResult): void {
     if (SETTLED_AGENT_STATES.has(node.state)) return;
+    this.#releaseAdmission(node);
     const heldPermit = node.state === "running" || node.state === "retrying";
     node.state = result.ok ? "completed" : result.error.code === "CANCELLED" ? "cancelled" : "failed";
     Reflect.deleteProperty(node, "steer");
