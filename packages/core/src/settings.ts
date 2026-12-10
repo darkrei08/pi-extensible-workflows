@@ -2,7 +2,7 @@ import { atomicWriteFile } from "./persistence.js";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getAgentDir, type ToolAnnotations } from "@earendil-works/pi-coding-agent";
-import type { AgentResourcePolicy, AgentResourceSelectorSources, AgentResourceSelectors, AgentResourceSelectorSet, ContextFileScope, JsonValue, WorkflowExtensionSettings, WorkflowRetentionSettings, WorkflowSettings, WorkflowSettingsOverrides, WorkflowSettingsResolution, WorkflowSettingsSources } from "./types.js";
+import type { AgentResourcePolicy, AgentResourceSelectorSources, AgentResourceSelectors, AgentResourceSelectorSet, ContextFileScope, JsonValue, WorkflowAdmissionSettings, WorkflowExtensionSettings, WorkflowRetentionSettings, WorkflowSettings, WorkflowSettingsOverrides, WorkflowSettingsResolution, WorkflowSettingsSources } from "./types.js";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -100,6 +100,17 @@ function validateRetention(value: unknown, settingsPath: string): Readonly<Workf
   if (value.maxTerminalRuns !== undefined && !positiveRetentionInteger(value.maxTerminalRuns)) fail("INVALID_SETTINGS", `${base}.maxTerminalRuns must be a positive integer`);
   return Object.freeze({ ...(value.olderThanDays === undefined ? {} : { olderThanDays: value.olderThanDays }), ...(value.maxTerminalRuns === undefined ? {} : { maxTerminalRuns: value.maxTerminalRuns }) });
 }
+function validateAdmission(value: unknown, settingsPath: string): Readonly<WorkflowAdmissionSettings> | undefined {
+  if (value === undefined) return undefined;
+  const base = `${settingsPath}.admission`;
+  if (!object(value)) fail("INVALID_SETTINGS", `${base} must be an object`);
+  const unknown = Object.keys(value).find((key) => key !== "mode" && key !== "footprintClass" && key !== "retryDelayMs");
+  if (unknown) fail("INVALID_SETTINGS", `Unknown admission setting at ${base}: ${unknown}`);
+  if (value.mode !== "off" && value.mode !== "dry_run" && value.mode !== "enforce") fail("INVALID_SETTINGS", `${base}.mode must be "off", "dry_run", or "enforce"`);
+  if (value.footprintClass !== undefined && value.footprintClass !== "SMALL" && value.footprintClass !== "MEDIUM" && value.footprintClass !== "LARGE") fail("INVALID_SETTINGS", `${base}.footprintClass must be "SMALL", "MEDIUM", or "LARGE"`);
+  if (value.retryDelayMs !== undefined && (!positiveInteger(value.retryDelayMs) || value.retryDelayMs > 60_000)) fail("INVALID_SETTINGS", `${base}.retryDelayMs must be an integer from 1 to 60000`);
+  return Object.freeze({ mode: value.mode, ...(value.footprintClass === undefined ? {} : { footprintClass: value.footprintClass }), ...(value.retryDelayMs === undefined ? {} : { retryDelayMs: value.retryDelayMs }) });
+}
 function parseSettings(path: string, partial: false): Readonly<WorkflowSettings>;
 function parseSettings(path: string, partial: true): Readonly<WorkflowSettingsOverrides>;
 function parseSettings(path: string, partial: boolean): Readonly<WorkflowSettings | WorkflowSettingsOverrides> {
@@ -110,7 +121,7 @@ function parseSettings(path: string, partial: boolean): Readonly<WorkflowSetting
     fail("CONFIG_ERROR", `Invalid workflow settings JSON at ${path}: ${errorText(error)}`);
   }
   if (!object(parsed)) fail("INVALID_SETTINGS", `Workflow settings at ${path} must be an object`);
-  const allowed = new Set(["concurrency", "modelAliases", "skills", "extensions", "extensionSettings", "tools", "retention", ...(partial ? [] : ["backgroundWidget", "codemodeTools"]) ]);
+  const allowed = new Set(["concurrency", "admission", "modelAliases", "skills", "extensions", "extensionSettings", "tools", "retention", ...(partial ? [] : ["backgroundWidget", "codemodeTools"]) ]);
   const unknown = Object.keys(parsed).find((key) => !allowed.has(key));
   if (Object.prototype.hasOwnProperty.call(parsed, "disabledAgentResources")) fail("INVALID_SETTINGS", `disabledAgentResources is no longer supported; use skills, extensions, and tools selectors (settings: ${path})`);
   if (unknown) fail("INVALID_SETTINGS", `Unknown workflow setting at ${path}: ${unknown}`);
@@ -126,10 +137,11 @@ function parseSettings(path: string, partial: boolean): Readonly<WorkflowSetting
   const extensions = validateSelectorList(parsed.extensions, path, "extensions");
   const extensionSettings = parsed.extensionSettings === undefined ? undefined : validateWorkflowExtensionSettings(parsed.extensionSettings, path, "INVALID_SETTINGS");
   const retention = validateRetention(parsed.retention, path);
+  const admission = validateAdmission(parsed.admission, path);
   return Object.freeze({
     ...(concurrency === undefined ? {} : { concurrency }), ...(backgroundWidget === undefined ? {} : { backgroundWidget }), ...(codemodeTools === undefined ? {} : { codemodeTools }), ...(modelAliases === undefined ? {} : { modelAliases }),
     ...(skills === undefined ? {} : { skills }), ...(extensions === undefined ? {} : { extensions }),
-    ...(extensionSettings === undefined ? {} : { extensionSettings }), ...(tools === undefined ? {} : { tools }), ...(retention === undefined ? {} : { retention }),
+    ...(extensionSettings === undefined ? {} : { extensionSettings }), ...(tools === undefined ? {} : { tools }), ...(retention === undefined ? {} : { retention }), ...(admission === undefined ? {} : { admission }),
   });
 }
 export function loadSettings(path = workflowSettingsPath()): Readonly<WorkflowSettings> { return parseSettings(path, false); }
@@ -149,6 +161,10 @@ export function loadCodemodeToolsSetting(agentDir?: string): WorkflowSettings["c
   try { return loadSettings(workflowSettingsPath(agentDir)).codemodeTools; } catch { return undefined; }
 }
 export function loadSettingsOverrides(path: string): Readonly<WorkflowSettingsOverrides> { return parseSettings(path, true); }
+/** The `admission` setting at load time (global settings only, like codemodeTools). Absent means off. */
+export function loadAdmissionSetting(agentDir?: string): Readonly<WorkflowAdmissionSettings> | undefined {
+  try { return loadSettings(workflowSettingsPath(agentDir)).admission; } catch { return undefined; }
+}
 export function resolveWorkflowSettings(cwd: string, projectTrusted: boolean, globalSettingsPath = workflowSettingsPath()): WorkflowSettingsResolution & { selectorSources: AgentResourceSelectorSources } {
   const projectSettingsPath = workflowProjectSettingsPath(cwd);
   const consumerGlobal = loadSettings(globalSettingsPath);
@@ -163,7 +179,7 @@ export function resolveWorkflowSettings(cwd: string, projectTrusted: boolean, gl
     ...(global.tools === undefined && project.tools === undefined ? {} : { tools: [...(global.tools ?? []), ...(project.tools ?? [])] }),
   });
   const sources: WorkflowSettingsSources = { concurrency: project.concurrency === undefined ? globalSettingsPath : projectSettingsPath, modelAliases: project.modelAliases === undefined ? globalSettingsPath : projectSettingsPath };
-  for (const key of ["skills", "extensions", "tools", "extensionSettings", "retention"] as const) if (effective[key] !== undefined) sources[key] = project[key] === undefined ? globalSettingsPath : projectSettingsPath;
+  for (const key of ["skills", "extensions", "tools", "extensionSettings", "retention", "admission"] as const) if (effective[key] !== undefined) sources[key] = project[key] === undefined ? globalSettingsPath : projectSettingsPath;
   return { globalSettingsPath, projectSettingsPath, projectTrusted, global, project, effective, sources, selectorSources };
 }
 export function validateModelAliasAvailability(aliases: Readonly<Record<string, string>>, names: readonly string[], availableModels: ReadonlySet<string>, knownModels: ReadonlySet<string>, settingsPath?: string): void {

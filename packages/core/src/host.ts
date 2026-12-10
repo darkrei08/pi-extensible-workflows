@@ -15,7 +15,8 @@ import { retainTerminalRuns } from "./retention.js";
 import type { PersistedRun, WorktreeReference } from "./persistence.js";
 import { validateBudget, WorkflowBudgetRuntime } from "./budget.js";
 import { SerialLane, asWorkflowError, createLaunchSnapshot, errorCode, errorText, fail, isNodeError, jsonValue, modelAliasErrorName, object, parseModelReference, positiveInteger, reachableTools, resolveModelReference, VIRTUAL_MODEL_PROVIDER, sanitizeDisplayText, validateModelAliases } from "./utils.js";
-import { loadCodemodeToolsSetting, preflight, resolveAgentResourcePolicy, staticAgentPreparationOptions, resolveWorkflowSettings, validateCheckpoint, validateModelAliasAvailability, validateWorkflowLaunchWithRegistry, workflowProjectSettingsPath, workflowSettingsPath, workflowToolExposure } from "./validation.js";
+import { loadAdmissionSetting, loadCodemodeToolsSetting, preflight, resolveAgentResourcePolicy, staticAgentPreparationOptions, resolveWorkflowSettings, validateCheckpoint, validateModelAliasAvailability, validateWorkflowLaunchWithRegistry, workflowProjectSettingsPath, workflowSettingsPath, workflowToolExposure } from "./validation.js";
+import { AgentAdmissionController, createProcTelemetryProvider } from "./agent-admission.js";
 import { beginWorkflowExtensionLoading, loadingRegistry, resetWorkflowRegistryIfIdle, retainWorkflowRegistry, type WorkflowRegistryApi } from "./registry.js";
 import { agentHandleTurnPath, agentIdentityPath, agentWorktree, encoded, executeShellCommand, persistActiveAgentAttempt, persistAgentAttempts, readShellResult, runWorkflow, shellIdentityPath, toolIdentityPath } from "./execution.js";
 import { prepareScriptToolLoadout, scriptTool, scriptToolContext, scriptToolValue, validateScriptToolReferences } from "./script-tools.js";
@@ -336,6 +337,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
   // The widget draws the background subagents this host observes (liveSubagents, below) after the runs.
   const backgroundWidgetController = backgroundWidget(pi, backgroundWidgetEnabled, widgetAgentsOpener((ctx, key) => openAgents(ctx, key)), () => liveSubagents.values());
   const codemodeTools = loadCodemodeToolsSetting(extensionAgentDir);
+  const admissionSetting = loadAdmissionSetting(extensionAgentDir);
   const logBridge = (store: RunStore, lifecycle: RunLifecycle, workflowName: string) => async (message: string) => {
     const timestamp = Date.now();
     const bounded = utf8Prefix(message, DELIVERY_LIMIT_BYTES);
@@ -853,7 +855,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     });
     await eventPublisher.agentStates(run.store, run.metadata, previousAgents, runState.agents);
     run.update?.(workflowToolUpdate(withLiveActivities(runState)));
-  });
+  }, admissionSetting === undefined ? undefined : new AgentAdmissionController({ mode: admissionSetting.mode, telemetry: createProcTelemetryProvider(), ...(admissionSetting.retryDelayMs === undefined ? {} : { retryDelayMs: admissionSetting.retryDelayMs }), ...(admissionSetting.footprintClass === undefined ? {} : { defaultFootprintClass: admissionSetting.footprintClass }) }));
   const cleanupTerminalRun = async (runId: string): Promise<void> => {
     const run = runs.get(runId);
     if (!run) return;
