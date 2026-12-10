@@ -360,7 +360,7 @@ void test("scheduler admission: dry_run emits one structured decision line; off 
   const spawned = scheduler.spawn("dry", "p", { label: "p", cwd: "/repo", tools: [] });
   assert.equal((await spawned.result).ok, true, "dry_run must execute the agent despite computed reject");
   assert.equal(lines.length, 1, "exactly one decision line per evaluate() verdict");
-  const logged = JSON.parse(lines[0] as string) as Record<string, unknown> & { signals?: Record<string, unknown> };
+  const logged = JSON.parse(lines[0] as string) as Record<string, unknown> & { signals: Record<string, unknown> };
   assert.equal(logged.timestamp, new Date(100_000).toISOString());
   assert.equal(logged.mode, "dry_run");
   assert.equal(logged.decision, "admit");
@@ -369,8 +369,8 @@ void test("scheduler admission: dry_run emits one structured decision line; off 
   assert.equal(logged.state, "stop");
   assert.equal(logged.agentId, spawned.id);
   assert.equal(logged.runId, "dry");
-  assert.equal(logged.signals?.memAvailableGiB, 3.9);
-  assert.equal(logged.signals?.psiMemSomeAvg10, 0);
+  assert.equal(logged.signals.memAvailableGiB, 3.9);
+  assert.equal(logged.signals.psiMemSomeAvg10, 0);
   assert.equal(controller.reservations.length, 0);
 
   const offLines: string[] = [];
