@@ -10,6 +10,12 @@ Deterministic, resumable multi-agent workflow orchestration for Pi.
 
 Requires Node.js 22.19 or newer. This is trusted Pi host code with the same filesystem and process access as Pi. Install only code you trust.
 
+## Architecture
+
+![pi-extensible-workflows architecture: workflow author registers a script with the deterministic resumable core, which fans out to parallel agents merging into a review gate that completes or loops back, with TUI, Herdr, and trajectory views](docs/archify/pi-extensible-workflows.svg)
+
+A registered workflow script runs on the deterministic, resumable core: fan-out to parallel agents, merge into review, complete or loop back.
+
 ## See it
 
 <table>
