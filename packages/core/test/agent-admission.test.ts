@@ -348,3 +348,43 @@ void test("scheduler admission: off mode preserves legacy behavior (no reservati
   assert.equal((await spawned.result).ok, true);
   assert.equal(controller.reservations.length, 0);
 });
+
+void test("scheduler admission: dry_run emits one structured decision line; off emits none", async () => {
+  const lines: string[] = [];
+  const controller = new AgentAdmissionController({
+    mode: "dry_run", nowS: () => 100, telemetry: () => baselineTelemetry({ memAvailableGiB: 3.9 }),
+    decisionLog: (_entry, line) => { lines.push(line); },
+  });
+  const scheduler = new FairAgentScheduler(async ({ prompt }) => prompt, 4, undefined, controller);
+  scheduler.addRun("dry", 4);
+  const spawned = scheduler.spawn("dry", "p", { label: "p", cwd: "/repo", tools: [] });
+  assert.equal((await spawned.result).ok, true, "dry_run must execute the agent despite computed reject");
+  assert.equal(lines.length, 1, "exactly one decision line per evaluate() verdict");
+  const logged = JSON.parse(lines[0] as string) as Record<string, unknown> & { signals?: Record<string, unknown> };
+  assert.equal(logged.timestamp, new Date(100_000).toISOString());
+  assert.equal(logged.mode, "dry_run");
+  assert.equal(logged.decision, "admit");
+  assert.equal(logged.computedDecision, "reject");
+  assert.equal(logged.reason, "critical-pressure");
+  assert.equal(logged.state, "stop");
+  assert.equal(logged.agentId, spawned.id);
+  assert.equal(logged.runId, "dry");
+  assert.equal(logged.signals?.memAvailableGiB, 3.9);
+  assert.equal(logged.signals?.psiMemSomeAvg10, 0);
+  assert.equal(controller.reservations.length, 0);
+
+  const offLines: string[] = [];
+  const off = new AgentAdmissionController({ mode: "off", telemetry: () => baselineTelemetry({ memAvailableGiB: 3.9 }), decisionLog: (_e, line) => { offLines.push(line); } });
+  const offScheduler = new FairAgentScheduler(async ({ prompt }) => prompt, 4, undefined, off);
+  offScheduler.addRun("offlog", 4);
+  assert.equal((await offScheduler.spawn("offlog", "p", { label: "p", cwd: "/repo", tools: [] }).result).ok, true);
+  assert.deepEqual(offLines, [], "off mode must emit no decision lines");
+
+  const throwing = new AgentAdmissionController({
+    mode: "dry_run", telemetry: () => baselineTelemetry(),
+    decisionLog: () => { throw new Error("sink exploded"); },
+  });
+  const throwingScheduler = new FairAgentScheduler(async ({ prompt }) => prompt, 4, undefined, throwing);
+  throwingScheduler.addRun("throwlog", 4);
+  assert.equal((await throwingScheduler.spawn("throwlog", "p", { label: "p", cwd: "/repo", tools: [] }).result).ok, true, "logging failure must never break dispatch");
+});

@@ -855,7 +855,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     });
     await eventPublisher.agentStates(run.store, run.metadata, previousAgents, runState.agents);
     run.update?.(workflowToolUpdate(withLiveActivities(runState)));
-  }, admissionSetting === undefined ? undefined : new AgentAdmissionController({ mode: admissionSetting.mode, telemetry: createProcTelemetryProvider(), ...(admissionSetting.retryDelayMs === undefined ? {} : { retryDelayMs: admissionSetting.retryDelayMs }), ...(admissionSetting.footprintClass === undefined ? {} : { defaultFootprintClass: admissionSetting.footprintClass }) }));
+  }, admissionSetting === undefined ? undefined : new AgentAdmissionController({ mode: admissionSetting.mode, telemetry: createProcTelemetryProvider(), decisionLog: (entry, line) => { const run = entry.runId === undefined ? undefined : runs.get(entry.runId); if (run) void logBridge(run.store, run.lifecycle, run.metadata.name)(line).catch(() => undefined); else try { pi.appendEntry<WorkflowLogEntry>(WORKFLOW_LOG_ENTRY, { workflowName: entry.runId ?? "admission", message: line }); } catch { /* Logging must not break dispatch. */ } }, ...(admissionSetting.retryDelayMs === undefined ? {} : { retryDelayMs: admissionSetting.retryDelayMs }), ...(admissionSetting.footprintClass === undefined ? {} : { defaultFootprintClass: admissionSetting.footprintClass }) }));
   const cleanupTerminalRun = async (runId: string): Promise<void> => {
     const run = runs.get(runId);
     if (!run) return;

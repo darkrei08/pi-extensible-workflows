@@ -1771,6 +1771,7 @@ export class FairAgentScheduler {
             waitS: Math.max(0, nowS - (item.node.enqueuedAtS ?? nowS)),
             alreadyQueued: item.node.admissionDeferred === true,
           });
+          admission.logDecision(verdict, { agentId: item.node.id, runId: item.node.runId, nowS });
           if (verdict.decision === "defer") {
             item.node.admissionDeferred = true;
             run.queue.unshift(item);

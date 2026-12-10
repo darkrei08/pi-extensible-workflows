@@ -68,6 +68,19 @@ export interface AdmissionVerdict {
   reservation?: AdmissionReservation;
   signals?: AdmissionTelemetry;
 }
+export interface AdmissionDecisionLogEntry {
+  timestamp: string;
+  mode: AdmissionMode;
+  /** Executed decision (in dry_run this is always admit). */
+  decision: AdmissionDecision;
+  computedDecision: AdmissionDecision;
+  reason: AdmissionReason;
+  state: AdmissionStateName;
+  agentId: string;
+  runId?: string;
+  signals?: AdmissionTelemetry;
+}
+export type AdmissionDecisionLogSink = (entry: AdmissionDecisionLogEntry, line: string) => void;
 export interface AdmissionContext {
   agentId: string;
   footprintClass?: AdmissionFootprintClass;
@@ -89,6 +102,8 @@ export interface AdmissionControllerOptions {
   nowS?: () => number;
   retryDelayMs?: number;
   defaultFootprintClass?: AdmissionFootprintClass;
+  /** Structured one-line-per-decision sink; the host routes it to its workflow log. */
+  decisionLog?: AdmissionDecisionLogSink;
 }
 
 type SignalDef = { id: string; level: "stop" | "throttle"; immediate: boolean; enter: (t: AdmissionTelemetry) => boolean; exit: (t: AdmissionTelemetry) => boolean };
@@ -123,6 +138,7 @@ export class AgentAdmissionController {
   readonly defaultFootprintClass: AdmissionFootprintClass;
   readonly #telemetryProvider: (() => AdmissionTelemetry | null) | undefined;
   readonly #nowS: () => number;
+  readonly #decisionLog: AdmissionDecisionLogSink | undefined;
 
   constructor(options: AdmissionControllerOptions = {}) {
     this.mode = options.mode ?? "off";
@@ -130,6 +146,31 @@ export class AgentAdmissionController {
     this.defaultFootprintClass = options.defaultFootprintClass ?? "MEDIUM";
     this.#telemetryProvider = options.telemetry;
     this.#nowS = options.nowS ?? (() => Date.now() / 1000);
+    this.#decisionLog = options.decisionLog;
+  }
+
+  /**
+   * Emit the structured decision line for one verdict (called by the scheduler
+   * dispatch site, the only place run/node identity is known). Fire-and-forget:
+   * a failing sink must never break dispatch, mirroring the host log bridges.
+   */
+  logDecision(verdict: AdmissionVerdict, context: { agentId: string; runId?: string; nowS?: number }): void {
+    const sink = this.#decisionLog;
+    if (!sink) return;
+    try {
+      const entry: AdmissionDecisionLogEntry = {
+        timestamp: new Date((context.nowS ?? this.#nowS()) * 1000).toISOString(),
+        mode: this.mode,
+        decision: verdict.decision,
+        computedDecision: verdict.computedDecision,
+        reason: verdict.reason,
+        state: verdict.state,
+        agentId: context.agentId,
+        ...(context.runId === undefined ? {} : { runId: context.runId }),
+        ...(verdict.signals === undefined ? {} : { signals: { ...verdict.signals } }),
+      };
+      sink(entry, JSON.stringify(entry));
+    } catch { /* Logging is advisory; dispatch proceeds. */ }
   }
 
   nowS(): number { return this.#nowS(); }
