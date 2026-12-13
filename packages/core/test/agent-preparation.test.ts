@@ -144,7 +144,7 @@ void test("deferred extension tool propagates when authorized, stays denied othe
   // Issue #18: the parent ceiling must include deferred tools a live
   // extension registered, not only the parent's active snapshot. Hidden
   // tools stay unreachable.
-  const parentTools = reachableTools({ getActiveTools: () => ["read"], getAllTools: () => [{ name: "read", exposure: "direct" } as never, { name: "wave5_dummy_probe", exposure: "deferred" } as never, { name: "hidden_probe", exposure: "hidden" } as never] });
+  const parentTools = reachableTools({ getActiveTools: () => ["read"], getAllTools: () => [{ name: "read", exposure: "direct" }, { name: "wave5_dummy_probe", exposure: "deferred" }, { name: "hidden_probe", exposure: "hidden" }] });
   assert.deepEqual(parentTools, ["read", "wave5_dummy_probe"]);
   const executor = new WorkflowAgentExecutor({ ...root, tools: new Set(parentTools) });
   const authorized = await executor.prepare(options({ tools: ["wave5_dummy_probe"], extensions: [extension] }));
