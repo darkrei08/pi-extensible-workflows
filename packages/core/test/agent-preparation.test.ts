@@ -11,7 +11,7 @@ import { testExtensionApi } from "./support.js";
 import { testTransport } from "./test-transport.js";
 import { validateAgentOptions } from "../src/validation.js";
 import { FairAgentScheduler, WorkflowAgentExecutor, createLocalPiSession, prepareAgentSetupForInspection, type AgentExecutionRoot } from "../src/agent-execution.js";
-import { createLaunchSnapshot } from "../src/utils.js";
+import { createLaunchSnapshot, reachableTools } from "../src/utils.js";
 import { RunStore, listRunIds } from "../src/persistence.js";
 import { WorkflowError, type AgentTransport, type JsonValue, type ModelSpec } from "../src/types.js";
 
@@ -132,6 +132,27 @@ void test("consumer defaults are ordered selectors, not an authorization ceiling
   assert.deepEqual(selected.tools, ["read", "write"]);
   assert.deepEqual(selected.skills.slice(selected.skills.lastIndexOf("!*") + 1), ["authorized"]);
   assert.deepEqual(selected.extensions.slice(selected.extensions.lastIndexOf("!*") + 1), [extension]);
+});
+
+void test("deferred extension tool propagates when authorized, stays denied otherwise", async (t) => {
+  const root = fixture(t);
+  const agentDir = root.agentDir;
+  assert.ok(agentDir);
+  const extension = join(agentDir, "extensions", "deferred.js");
+  mkdirSync(join(agentDir, "extensions"));
+  writeFileSync(extension, "export default function() {};");
+  // Issue #18: the parent ceiling must include deferred tools a live
+  // extension registered, not only the parent's active snapshot. Hidden
+  // tools stay unreachable.
+  const parentTools = reachableTools({ getActiveTools: () => ["read"], getAllTools: () => [{ name: "read", exposure: "direct" } as never, { name: "wave5_dummy_probe", exposure: "deferred" } as never, { name: "hidden_probe", exposure: "hidden" } as never] });
+  assert.deepEqual(parentTools, ["read", "wave5_dummy_probe"]);
+  const executor = new WorkflowAgentExecutor({ ...root, tools: new Set(parentTools) });
+  const authorized = await executor.prepare(options({ tools: ["wave5_dummy_probe"], extensions: [extension] }));
+  assert.ok(authorized.tools.includes("wave5_dummy_probe"));
+  assert.ok(authorized.extensions.slice(authorized.extensions.lastIndexOf("!*") + 1).includes(extension));
+  const denied = await executor.prepare(options({ tools: ["!wave5_dummy_probe"], extensions: [extension] }));
+  assert.ok(!denied.tools.includes("wave5_dummy_probe"));
+  await assert.rejects(executor.prepare(options({ tools: ["hidden_probe"], extensions: [extension] })), (error: unknown) => error instanceof WorkflowError && error.code === "UNKNOWN_TOOL");
 });
 
 void test("frozen configurations replay without preparation hooks or alias resolution", async (t) => {

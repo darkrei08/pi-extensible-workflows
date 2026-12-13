@@ -52,6 +52,7 @@ type TestExtensionApiOptions = {
   on?: (event: string, handler: never) => void;
   getThinkingLevel?: ExtensionAPI["getThinkingLevel"];
   getActiveTools?: ExtensionAPI["getActiveTools"];
+  getAllTools?: ExtensionAPI["getAllTools"];
   appendEntry?: (type: string, data: TestWorkflowLogEntry) => void;
   sendMessage?: (message: TestWorkflowMessage, options?: TestWorkflowMessageOptions) => void;
   registerEntryRenderer?(type: string, renderer: unknown): void;
@@ -71,6 +72,7 @@ export function testExtensionApi(options: TestExtensionApiOptions = {}): Workflo
       if (isTestWorkflowLogEntry(data)) options.appendEntry?.(type, data);
     },
     getActiveTools: options.getActiveTools ?? (() => []),
+    ...(options.getAllTools ? { getAllTools: options.getAllTools } : {}),
     getThinkingLevel: options.getThinkingLevel ?? (() => "medium"),
     on: (event: string, handler: never) => { options.on?.(event, handler); return () => {}; },
     registerCommand: options.registerCommand ?? (() => {}),
