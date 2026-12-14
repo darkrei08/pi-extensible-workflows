@@ -2618,6 +2618,41 @@ void test("includes failed extension provider registration in createLocalPiSessi
     rmSync(rootDir, { recursive: true, force: true });
   }
 });
+void test("a known model missing from the child registry under a resource policy is typed MODEL_NOT_IN_CHILD_REGISTRY", async () => {
+  // The parent-side gate has already established availability; the model is
+  // absent here only because child selection loaded no extension registering
+  // its provider. That must not read as UNKNOWN_MODEL: the operator's fix is
+  // to authorize the provider extension after the !* reset, not to rename
+  // the model. No agent session is created when validation fails.
+  const rootDir = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-child-registry-"));
+  const agentDir = join(rootDir, "agent");
+  const cwd = join(rootDir, "project");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(agentDir, "auth.json"), "{}");
+  const extensionFactory: NonNullable<SessionInput["extensionFactories"]>[number] = (pi) => {
+    pi.registerProvider("other", { models: [{ id: "other-model", name: "Other model", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1_024, maxTokens: 128 }] });
+  };
+  const resourcePolicy: NonNullable<SessionInput["resourcePolicy"]> = {
+    globalSettingsPath: join(agentDir, "settings.json"),
+    projectSettingsPath: join(cwd, ".pi", "settings.json"),
+    projectTrusted: true,
+    global: { skills: [], extensions: [] },
+    project: { skills: [], extensions: [] },
+    effective: { skills: ["!*"], extensions: ["!*"] },
+    unmatchedSkills: [],
+    unmatchedExtensions: [],
+    selectorSources: { global: { skills: ["!*"], extensions: ["!*"] }, project: { skills: [], extensions: [] } },
+  };
+  try {
+    await assert.rejects(
+      async () => { await createLocalPiSession({ cwd, agentDir, model: { provider: "proxied", model: "missing" }, tools: [], sessionLabel: "child-registry", extensionFactories: [extensionFactory], resourcePolicy }); },
+      (error: unknown) => error instanceof WorkflowError && error.code === "MODEL_NOT_IN_CHILD_REGISTRY" && error.message.includes("proxied/missing") && error.message.includes("not registered in the child session registry"),
+    );
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
 void test("a provider that fails to register has its reason kept, not swallowed", () => {
   // Swallowing the failure leaves "Unknown model: acme/fast", which reads as a
   // typo in a model name and sends the reader to the wrong file. Why the models

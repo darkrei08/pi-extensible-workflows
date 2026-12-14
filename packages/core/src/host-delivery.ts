@@ -114,6 +114,7 @@ const WORKFLOW_ERROR_PROSE: Record<WorkflowErrorCode, (detail: string) => string
   GLOBAL_COLLISION: (detail) => `The workflow global name is already in use: ${detail}.`,
   MISSING_WORKFLOW: (detail) => `The registered workflow function is unavailable: ${detail}.`,
   UNKNOWN_MODEL: (detail) => `The workflow requested the unavailable model ${detail.replace(/^(?:Unknown model|Invalid model spec|Required model is unavailable):\s*/, "")}.`,
+  MODEL_NOT_IN_CHILD_REGISTRY: (detail) => `The workflow model is not registered in the child session: ${detail.replace(/^Model \S+ is not registered in the child session registry/, "the model").trim()}.`,
   UNKNOWN_TOOL: (detail) => `The workflow requested the unavailable tool ${detail.replace(/^Unknown tool:\s*/, "")}.`,
   UNKNOWN_AGENT: (detail) => `The workflow requested an unavailable owned agent: ${detail}.`,
   RUN_OWNED: (detail) => /already owned|active ownership/.test(detail) ? "The workflow session is already in use." : `The workflow session is already in use: ${detail}.`,

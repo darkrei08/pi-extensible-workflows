@@ -422,6 +422,7 @@ async function createLocalPiSessionHandle(input: SessionInput, sessionStartEvent
   const builtinNames = builtins.flatMap((extension) => typeof extension === "function" ? [] : [extension.name]);
   const extensionFactories = [...builtins, ...(input.extensionFactories ?? [])];
   const policy = input.resourcePolicy;
+  let unselectedDiscoveredExtensions: readonly string[] = [];
   if (policy) {
     settingsManager = SettingsManager.create(input.cwd, agentDir, { projectTrusted: false });
     settingsManager.setProjectTrusted(policy.projectTrusted);
@@ -430,6 +431,7 @@ async function createLocalPiSessionHandle(input: SessionInput, sessionStartEvent
     const discoveredExtensions = [...new Set(resolved.extensions.filter(({ enabled, metadata }) => enabled && (policy.projectTrusted || metadata.scope !== "project")).map(({ path }) => extensionIdentity(path)))];
     const selectorSources = policy.selectorSources;
     const selectedExtensions = selectResourcesByLayers(resourceSelectorLayers(selectorSources, "extensions"), discoveredExtensions).filter((path) => policy.capabilities === undefined || policy.capabilities.extensions.includes(path));
+    unselectedDiscoveredExtensions = discoveredExtensions.filter((path) => !selectedExtensions.includes(path));
     const extensionPaths = selectedExtensions.filter((path) => path.startsWith(BUILTIN_EXTENSION_PREFIX) || !isWorkflowHostEntry(path));
     policy.selectedExtensions = selectedExtensions;
     policy.unmatchedExtensions = unmatchedResourcePatterns(policy.effective.extensions, discoveredExtensions);
@@ -480,7 +482,19 @@ async function createLocalPiSessionHandle(input: SessionInput, sessionStartEvent
     // missing, so the failure travels with the complaint rather than being
     // swallowed — otherwise a misconfigured gateway reads as a typo in a model
     // name.
-    const because = providerFailures.length > 0 ? ` (provider registration failed — ${providerFailures.join("; ")})` : isLlamaModel(input.model) ? " (Pi does not expose its built-in llama.cpp provider to extension sessions; declare the llama.cpp server as a provider in models.json and use that model instead)" : "";
+    if (isLlamaModel(input.model)) throw new WorkflowError("UNKNOWN_MODEL", `Unknown model: ${input.model.provider}/${input.model.model} (Pi does not expose its built-in llama.cpp provider to extension sessions; declare the llama.cpp server as a provider in models.json and use that model instead)`);
+    if (input.resourcePolicy) {
+      // The parent-side gate already established that this model is available;
+      // it is absent here because child selection did not load the extension
+      // that registers its provider (or that registration produced no such
+      // model). Say so instead of reporting a known model as unknown: the
+      // fix is to authorize that extension explicitly after the `!*` reset,
+      // not to rename the model.
+      const exclusions = unselectedDiscoveredExtensions.length > 0 ? ` (${String(unselectedDiscoveredExtensions.length)} enabled extension${unselectedDiscoveredExtensions.length === 1 ? "" : "s"} excluded by selection: ${unselectedDiscoveredExtensions.slice(0, 3).join(", ")})` : "";
+      const because = providerFailures.length > 0 ? ` (provider registration failed — ${providerFailures.join("; ")})` : exclusions;
+      throw new WorkflowError("MODEL_NOT_IN_CHILD_REGISTRY", `Model ${input.model.provider}/${input.model.model} is not registered in the child session registry${because}; authorize the provider-registering extension explicitly after the !* reset or register the provider in models.json`);
+    }
+    const because = providerFailures.length > 0 ? ` (provider registration failed — ${providerFailures.join("; ")})` : "";
     throw new WorkflowError("UNKNOWN_MODEL", `Unknown model: ${input.model.provider}/${input.model.model}${because}`);
   }
   const effectiveSessionStartEvent = input.settings === undefined && sessionStartEvent === undefined ? undefined : { ...(sessionStartEvent ?? { type: "session_start" as const, reason: "startup" as const }), settings: input.settings ?? Object.freeze({}) };
