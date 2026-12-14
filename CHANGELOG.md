@@ -1,6 +1,28 @@
 # Changelog
 ## Unreleased
 
+## [6.4.0] - 2026-11-16
+
+**This minor version contains a breaking change.** Shipping it as 6.4.0 is an explicit operator choice, not a SemVer-compliant version. Read the breaking changes before upgrading.
+
+### Breaking changes
+
+- The extension no longer shows its own release notes notice at startup. Pi versions with earendil-works/pi#8790 show the package `CHANGELOG.md` under "Extension Updates" after an update of an npm or git install; older Pi versions, RPC mode, and extensions loaded by path show no release notes. `<agentDir>/pi-extensible-workflows/changelog-state.json` is no longer read or written and can be deleted.
+
+### New capabilities
+
+- New `worktreeSetup` workflow setting: an array of shell commands that runs in order inside each newly created workflow or subagent worktree, for example `["wt step copy-ignored --require-include"]` with worktrunk to copy Git-ignored local context listed in `.worktreeinclude`. Commands get `PIEWF_WORKTREE_PATH`, `PIEWF_SOURCE_ROOT`, and `PIEWF_WORKTREE_BRANCH`. A failing or 10-minute-timed-out command fails with `WORKTREE_FAILED` and removes the worktree. Existing, borrowed, and inherited worktrees never run it again (#291).
+- `reviewLoop` accepts `sharedReviewer: true` to keep one persistent reviewer handle across iterations, like the developer, instead of a fresh reviewer each iteration. Later review turns receive only the developer summary and rely on the reviewer's own transcript for the task and previous findings.
+
+### Fixes
+
+- `@piewf/cli` bundles Pi 1.5.2 instead of 1.0.0, so `piewf` resolves models added to Pi's catalog since 1.0. Build and test against Pi 1.5.2. This drops Pi 1.0.0's vulnerable undici and brace-expansion versions, so package verification no longer exempts any advisory (#354).
+- Core depends on `minimatch` 11.0.8 instead of 10.2.5, fixing GHSA-g3hv-75wg-m249.
+- Prompt inspection works again on Pi 1.2.0 and later, which changed the internal `before_agent_start` emitter signature.
+- In the agents workspace, plain Home and End (`\x1b[1~`, `\x1b[4~` from tmux and screen) end the notices again on Pi 1.5, where they no longer bind to an alt screen action.
+- `piewf doctor cleanup` and automatic retention no longer refuse a whole session as "corrupt or incomplete" when a worktree that one of its runs borrowed was already removed, for example with `git worktree remove`. Deletion counts the missing directory as already cleaned up; resuming or retrying that run still requires it.
+- The `subagents_run` tool description now tells the model that extensions may accept extra options and that their usage is described in the system prompt, so extension-owned options outside the core schema are discoverable (#368).
+
 ## [6.3.0] - 2026-10-25
 
 **This minor version contains breaking changes.** Shipping them as 6.3.0 is an explicit operator choice, not a SemVer-compliant version. Read the breaking changes before upgrading.
