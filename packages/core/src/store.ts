@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { access, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { HARD_TERMINAL_RUN_STATES, WorkflowError, type CheckpointResponseDetails, type PreparedAgentConfiguration, type JsonValue, type LaunchSnapshot, type WorkflowErrorCode, type WorkflowLaunchMode, type WorkflowRunEvent } from "./types.js";
@@ -13,8 +13,8 @@ import {
   type Journal, type PendingWorkflowDecision, type PersistedOwnershipNode,
   type PersistedRun, type RunSummary, type RunSummaryArtifacts, type WorktreeReference, type EvidenceRecord,
 } from "./decoders.js";
-import { atomicJson, atomicPrettyJson, atomicWriteFile, git, gitIdentity, json } from "./io.js";
-import { runsDirectory, safePart, structuralPath } from "./paths.js";
+import { atomicJson, atomicPrettyJson, atomicWriteFile, git, gitIdentity, json, runWorktreeSetup } from "./io.js";
+import { canonicalPath, runsDirectory, safePart, sameFilesystemPath, structuralPath } from "./paths.js";
 
 const SYSTEM_PROMPT_STORAGE = ".system-prompts";
 const SYSTEM_PROMPT_RECORDS = "records";
@@ -62,7 +62,7 @@ export class RunStore {
     this.directory = join(runsDirectory(this.cwd, sessionId, home), safePart(runId));
   }
   #assertRunIdentity(run: PersistedRun, code: WorkflowErrorCode, message: string): void {
-    if (resolve(run.cwd) !== this.cwd || run.sessionId !== this.sessionId || run.id !== this.runId) throw new WorkflowError(code, message);
+    if (!sameFilesystemPath(run.cwd, this.cwd) || run.sessionId !== this.sessionId || run.id !== this.runId) throw new WorkflowError(code, message);
   }
 
   async create(run: PersistedRun, snapshot: Readonly<LaunchSnapshot>): Promise<void> {
@@ -443,7 +443,7 @@ export class RunStore {
     const expected = this.expectedWorktree(owner);
     const relativePath = relative(this.directory, record.path);
     const relativeCwd = relative(record.path, record.cwd);
-    if (record.owner !== owner || resolve(record.path) !== expected.path || record.branch !== expected.branch || relativePath === ".." || relativePath.startsWith(`..${sep}`) || relativeCwd === ".." || relativeCwd.startsWith(`..${sep}`)) throw new Error(`Invalid worktree record for ${owner}`);
+    if (record.owner !== owner || !sameFilesystemPath(record.path, expected.path) || record.branch !== expected.branch || relativePath === ".." || relativePath.startsWith(`..${sep}`) || relativeCwd === ".." || relativeCwd.startsWith(`..${sep}`)) throw new Error(`Invalid worktree record for ${owner}`);
     return record;
   }
 
@@ -508,22 +508,22 @@ export class RunStore {
     catch (error) { throw coerceWorkflowError("RESUME_INCOMPATIBLE", error); }
   }
 
-  private async ownedWorktree(owner: string, cwd?: string): Promise<WorktreeReference> {
+  private async ownedWorktree(owner: string, cwd?: string, requireDirectory = true): Promise<WorktreeReference> {
     const records = await this.#loadWorktreeRecords(false);
     const matches = records.filter((candidate) => candidate.owner === owner);
     if (matches.length !== 1) throw new Error(`Missing or duplicate worktree record for ${owner}`);
     const record = matches[0];
     if (!record) throw new Error(`Missing or duplicate worktree record for ${owner}`);
     const validated = this.structuralWorktree(owner, record);
-    if (cwd !== undefined && resolve(cwd) !== resolve(validated.cwd)) throw new Error(`Invalid worktree record for ${owner}`);
-    await access(validated.cwd);
+    if (cwd !== undefined && !sameFilesystemPath(cwd, validated.cwd)) throw new Error(`Invalid worktree record for ${owner}`);
+    if (requireDirectory) await access(validated.cwd);
     return validated;
   }
 
-  private async resolveBorrowedWorktree(binding: BorrowedWorktreeBinding, seen: Set<string>): Promise<{ reference: WorktreeReference; sourceRunId: string; owner: string }> {
+  private async resolveBorrowedWorktree(binding: BorrowedWorktreeBinding, seen: Set<string>, requireDirectory = true): Promise<{ reference: WorktreeReference; sourceRunId: string; owner: string }> {
     try {
       const source = await this.sourceRun(binding.sourceRunId);
-      const resolved = await source.findNamedWorktree(binding.name, seen);
+      const resolved = await source.findNamedWorktree(binding.name, seen, requireDirectory);
       if (!resolved) throw new Error(`Missing named worktree ${binding.name} in source run ${binding.sourceRunId}`);
       if (resolved.owner !== binding.owner) throw new Error(`Borrowed worktree binding does not match source owner for ${binding.name}`);
       return resolved;
@@ -532,7 +532,7 @@ export class RunStore {
     }
   }
 
-  private async findNamedWorktree(name: string, seen: Set<string> = new Set()): Promise<{ reference: WorktreeReference; sourceRunId: string; owner: string } | undefined> {
+  private async findNamedWorktree(name: string, seen: Set<string> = new Set(), requireDirectory = true): Promise<{ reference: WorktreeReference; sourceRunId: string; owner: string } | undefined> {
     const owner = this.namedWorktreeOwner(name);
     if (seen.has(this.runId)) throw new WorkflowError("WORKTREE_FAILED", "Borrowed worktree bindings contain a cycle");
     const nextSeen = new Set(seen);
@@ -542,7 +542,7 @@ export class RunStore {
       const loaded = await this.load();
       if (loaded.run.parentRunId === undefined) throw new WorkflowError("WORKTREE_FAILED", `Borrowed worktree ${name} has no parent run`);
       const parent = await this.sourceRun(loaded.run.parentRunId);
-      const resolved = await parent.findNamedWorktree(name, nextSeen);
+      const resolved = await parent.findNamedWorktree(name, nextSeen, requireDirectory);
       if (!resolved || resolved.sourceRunId !== binding.sourceRunId || resolved.owner !== binding.owner) throw new WorkflowError("WORKTREE_FAILED", `Borrowed worktree binding for ${name} is not inherited from its parent run`);
       return resolved;
     }
@@ -552,10 +552,10 @@ export class RunStore {
       const loaded = await this.load();
       if (loaded.run.parentRunId === undefined) return undefined;
       const parent = await this.sourceRun(loaded.run.parentRunId);
-      return parent.findNamedWorktree(name, nextSeen);
+      return parent.findNamedWorktree(name, nextSeen, requireDirectory);
     }
     try {
-      const reference = await this.ownedWorktree(owner);
+      const reference = await this.ownedWorktree(owner, undefined, requireDirectory);
       return { reference, sourceRunId: this.runId, owner };
     } catch (error) {
       throw coerceWorkflowError("WORKTREE_FAILED", error);
@@ -577,21 +577,22 @@ export class RunStore {
         if (owners.has(owner)) throw new Error(`Duplicate worktree record for ${owner}`);
         owners.add(owner);
         const reference = this.structuralWorktree(owner, record);
-        paths.add(resolve(reference.path));
+        paths.add(canonicalPath(reference.path));
       }
       const entries = await readdir(join(this.directory, "worktrees"), { withFileTypes: true }).catch((error: unknown) => { if (isNodeError(error, "ENOENT")) return [] as import("node:fs").Dirent[]; throw error; });
-      for (const entry of entries) if (!entry.isDirectory() || entry.isSymbolicLink() || !paths.has(resolve(join(this.directory, "worktrees", entry.name)))) throw new Error(`Unrecorded worktree artifact: ${join(this.directory, "worktrees", entry.name)}`);
+      for (const entry of entries) if (!entry.isDirectory() || entry.isSymbolicLink() || !paths.has(canonicalPath(join(this.directory, "worktrees", entry.name)))) throw new Error(`Unrecorded worktree artifact: ${join(this.directory, "worktrees", entry.name)}`);
     } catch (error) {
       throw coerceWorkflowError("WORKTREE_FAILED", error);
     }
   }
 
 
-  async validateBorrowedWorktrees(): Promise<void> {
+  /** With requireDirectory false only the bindings are checked: deletion treats a worktree directory removed by hand as already cleaned up. */
+  async validateBorrowedWorktrees(requireDirectory = true): Promise<void> {
     try {
       const loaded = await this.load();
       if (loaded.run.parentRunId !== undefined) await this.validateParentRun(loaded.run.parentRunId);
-      for (const binding of await this.borrowedWorktreeRecords()) await this.resolveBorrowedWorktree(binding, new Set([this.runId]));
+      for (const binding of await this.borrowedWorktreeRecords()) await this.resolveBorrowedWorktree(binding, new Set([this.runId]), requireDirectory);
     } catch (error) {
       throw coerceWorkflowError("WORKTREE_FAILED", error);
     }
@@ -645,7 +646,7 @@ export class RunStore {
       const binding = name ? await this.borrowedWorktree(name) : undefined;
       if (binding) {
         const resolved = await this.resolveBorrowedWorktree(binding, new Set([this.runId]));
-        if (cwd !== undefined && resolve(cwd) !== resolve(resolved.reference.cwd)) throw new Error(`Invalid worktree record for ${owner}`);
+        if (cwd !== undefined && !sameFilesystemPath(cwd, resolved.reference.cwd)) throw new Error(`Invalid worktree record for ${owner}`);
         return resolved.reference;
       }
       return await this.ownedWorktree(owner, cwd);
@@ -679,7 +680,8 @@ export class RunStore {
       let markerWritten = false;
       try {
         const root = (await git(this.cwd, ["rev-parse", "--show-toplevel"])).trim();
-        const [canonicalRoot, canonicalCwd] = await Promise.all([realpath(root), realpath(this.cwd)]);
+        const canonicalRoot = canonicalPath(root);
+        const canonicalCwd = canonicalPath(this.cwd);
         const launchRelative = relative(canonicalRoot, canonicalCwd);
         if (launchRelative === ".." || launchRelative.startsWith(`..${sep}`)) throw new Error("launch cwd is outside the repository");
         await this.cleanupMarker(markerPath);
@@ -705,6 +707,9 @@ export class RunStore {
         await git(root, ["worktree", "add", "--no-checkout", path, branch]);
         worktreeCreated = true;
         await git(path, ["checkout", "--force", branch]);
+        // Only a physically new worktree runs the launch's setup; existing, borrowed, and inherited worktrees returned above.
+        const setup = loaded.snapshot.settings.worktreeSetup;
+        if (setup?.length) await runWorktreeSetup(setup, path, { PIEWF_WORKTREE_PATH: path, PIEWF_SOURCE_ROOT: root, PIEWF_WORKTREE_BRANCH: branch });
         await atomicJson(recordsPath, [...records, record]);
         await rm(markerPath, { force: true });
         return record;
