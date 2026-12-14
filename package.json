@@ -36,6 +36,9 @@
     "pack:core": "npm pack --workspace=packages/core --dry-run",
     "prepack": "npm run build"
   },
+  "overrides": {
+    "minimatch": "11.0.13"
+  },
   "engines": {
     "node": ">=22.19.0"
   },
