@@ -36,7 +36,7 @@ void test("orders resolved navigator runs by resolution time descending", () => 
   assert.deepEqual(navigatorAttentionSort(entries).map(({ id }) => id), ["new", "old"]);
 });
 
-const typeCheckAgentContext = (context: WorkflowOrchestrationContext): void => {
+export const typeCheckAgentContext = (context: WorkflowOrchestrationContext): void => {
   void context.agent("prompt");
   void context.agent("prompt", { advisor: true, nested: { enabled: true } });
   void context.agent("prompt", { model: "openai/gpt:medium", tools: ["read"] });
@@ -65,9 +65,9 @@ const typeCheckAgentContext = (context: WorkflowOrchestrationContext): void => {
   const functionOutputSchema = Type.Object({ value: Type.String() });
   const typedFunction = defineWorkflowFunction({ description: "typed", input: inputSchema, output: functionOutputSchema, run: async (input) => ({ value: input.value }) });
   const exactRun: (input: Static<typeof inputSchema>) => Promise<Static<typeof functionOutputSchema>> = typedFunction.run;
-  void exactRun;
+  assert.equal(typeof exactRun, "function");
   const typeCheckExtension: WorkflowExtension = { version: "1.0.0", headline: "Typed", functions: { typed: typedFunction } };
-  void typeCheckExtension;
+  assert.equal(typeCheckExtension.headline, "Typed");
   void defineWorkflowFunction({
     description: "wrong output", input: inputSchema, output: functionOutputSchema,
     // @ts-expect-error function output must match its schema
@@ -86,8 +86,7 @@ const typeCheckAgentContext = (context: WorkflowOrchestrationContext): void => {
   // @ts-expect-error outputSchema must not allow non-JSON extension options
   void context.agent("prompt", { outputSchema, advisor: () => true });
 };
-void typeCheckAgentContext;
-const typeCheckAgentSetupHook: WorkflowExtension = {
+export const typeCheckAgentSetupHook: WorkflowExtension = {
   version: "1.0.0",
   headline: "Typed setup hook",
   agentSetupHooks: {
@@ -106,26 +105,23 @@ const typeCheckAgentSetupHook: WorkflowExtension = {
         agent.sessionInput.customTools.push(customTool);
         agent.sessionInput.systemPromptAppend = "append";
         const transport = agent.transport;
-        void transport;
-        void model;
-        void tools;
+        assert.ok(transport);
+        assert.ok(model === undefined || typeof model === "string");
+        assert.ok(tools === undefined || Array.isArray(tools));
         // @ts-expect-error extension factories must use Pi's inline extension type
         agent.sessionInput.extensionFactories.push(123);
       },
     },
   },
 };
-void typeCheckAgentSetupHook;
-const typeCheckWorktreeContext = (context: WorkflowOrchestrationContext): void => {
+export const typeCheckWorktreeContext = (context: WorkflowOrchestrationContext): void => {
   void context.withWorktree("scope", () => "value");
   // @ts-expect-error withWorktree requires an explicit name
   void context.withWorktree(() => "value");
 };
-void typeCheckWorktreeContext;
-const typeCheckFunctionTools = (context: WorkflowFunctionContext): void => {
+export const typeCheckFunctionTools = (context: WorkflowFunctionContext): void => {
   const tools: Record<string, (args: Record<string, JsonValue>) => Promise<JsonValue>> = context.tools;
-  void tools;
-  const call = context.tools.retail_find;
+  const call = tools.retail_find;
   assert.ok(call);
   const result: Promise<JsonValue> = call({ query: "item", nested: { count: 1 }, values: [null, true] });
   void result;
@@ -139,7 +135,6 @@ const typeCheckFunctionTools = (context: WorkflowFunctionContext): void => {
   const knownResult: Promise<{ found: boolean }> = call({});
   void knownResult;
 };
-void typeCheckFunctionTools;
 
 void test("accepts but ignores legacy top-level extension descriptions", () => {
   const registry = new WorkflowRegistry();
@@ -560,16 +555,34 @@ void test("workflow_retry accepts a retry issued as soon as the previous retry c
       return next;
     });
   };
+  let childId: string | undefined;
+  let grandchildId: string | undefined;
+  let childrenSettled = true;
   try {
     await retry.execute("retry", { runId: sourceId, foreground: false }, undefined, undefined, context);
-    const childId = await failedChild;
+    childId = await failedChild;
     assert.equal((await new RunStore(home, "session", childId, home).load()).run.state, "failed");
     const again = decodeTestToolResult(await retry.execute("retry-again", { runId: childId, foreground: false }, undefined, undefined, context));
+    grandchildId = decodeTestRunStart(again.content[0]?.text ?? "null").runId;
     assert.equal(decodeTestRunStart(again.content[0]?.text ?? "null").parentRunId, childId);
   } finally {
     release();
-    RunStore.prototype.updateState = updateState;
+    try {
+      for (const settledId of [childId, grandchildId]) {
+        if (settledId === undefined) continue;
+        let settled = false;
+        for (let attempt = 0; attempt < 100 && !settled; attempt += 1) {
+          const { state } = (await new RunStore(home, "session", settledId, home).load()).run;
+          settled = state === "completed" || state === "failed";
+          if (!settled) await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        }
+        if (!settled) { childrenSettled = false; break; }
+      }
+    } finally {
+      RunStore.prototype.updateState = updateState;
+    }
   }
+  assert.equal(childrenSettled, true, "Timed out waiting for the retry child to settle");
 });
 void test("workflow_retry cleans up child startup when dynamic alias resolution fails", async () => {
   const home = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-retry-alias-failure-"));
@@ -593,8 +606,18 @@ void test("workflow_retry cleans up child startup when dynamic alias resolution 
   assert.deepEqual(await listRunIds(home, "session", home), [sourceId]);
   const started = decodeTestToolResult(await retry.execute("retry-succeeds", { runId: sourceId, foreground: false }, undefined, undefined, context));
   const childId = decodeTestRunStart(started.content[0]?.text ?? "null").runId;
-  assert.equal(resolverCalls, 3);
-  assert.notEqual(childId, sourceId);
+  let settled = false;
+  try {
+    assert.equal(resolverCalls, 3);
+    assert.notEqual(childId, sourceId);
+  } finally {
+    for (let attempt = 0; attempt < 100 && !settled; attempt += 1) {
+      const { state } = (await new RunStore(home, "session", childId, home).load()).run;
+      settled = state === "completed" || state === "failed";
+      if (!settled) await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+  }
+  assert.equal(settled, true, "Timed out waiting for the retry child to settle");
   loadingRegistry().freeze();
 });
 void test("workflow_retry blocks removed dynamic aliases from native bare-model fallback", async () => {

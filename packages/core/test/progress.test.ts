@@ -6,7 +6,7 @@ import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { contextualWorkflowAction, testExtensionApi, waitForIssue105 } from "./support.js";
 import workflowExtension, { createLaunchSnapshot, DEFAULT_SETTINGS, formatAgentDetail, formatCost, formatNavigatorDashboard, formatNavigatorRun, formatWorkflowPhaseDashboard, formatWorkflowProgress, mergeBudget, RunStore, truncateWorkflowProgress, WORKFLOW_AGENT_STALL_THRESHOLD_MS, type AgentRecord, type PersistedRun } from "../src/index.js";
-import { navigatorRunLabels, textBlock, workflowProgressBlock } from "../src/host-view.js";
+import { formatCheckpointReview, formatWorkflowCatalog, navigatorRunLabels, textBlock, workflowControlCall, workflowControlResult, workflowProgressBlock } from "../src/host-view.js";
 import { listRunIds } from "../src/persistence.js";
 import { testTransport, type TestPiSession, type TestPiSessionEvent } from "./test-transport.js";
 
@@ -53,6 +53,88 @@ void test("workflow progress sanitizes streamed activity before terminal renderi
   assert.match(rendered, /P1_TUI_STREAM_SECRETred/);
   assert.equal(rendered.includes(String.fromCharCode(27)), false);
   assert.equal(rendered.includes(String.fromCharCode(7)), false);
+});
+void test("workflow log rendering sanitizes terminal control sequences from log messages", () => {
+  const message = `hello \u001b[31mred\u001b]8;;https://example.invalid\u0007link\u001b]8;;\u0007 \u0001\u0085world\nplain`;
+  const rendered = formatWorkflowProgress(makeRun({ state: "completed", events: [{ type: "log", message, timestamp: Date.UTC(2024, 0, 2, 3, 4, 5) }] }), "\u25c7", undefined, Date.UTC(2024, 0, 2, 3, 4, 5), true, 200);
+  assert.match(rendered, /hello redlink/);
+  assert.match(rendered, /world/);
+  assert.match(rendered, /plain/);
+  assert.doesNotMatch(rendered, /example\.invalid|8;;/);
+  for (const code of [27, 7, 1, 0x85]) assert.equal(rendered.includes(String.fromCharCode(code)), false);
+});
+void test("workflow renderers sanitize workflow, phase, agent, warning and error fields", () => {
+  const evil = (text: string): string => `\u001b[31m${text}\u001b]8;;https://example.invalid\u0007\u0001\u0085end`;
+  const assertSanitized = (rendered: string, ...expected: RegExp[]): void => {
+    for (const text of expected) assert.match(rendered, text);
+    assert.doesNotMatch(rendered, /example\.invalid|8;;/);
+    for (const code of [27, 7, 1, 0x85]) assert.equal(rendered.includes(String.fromCharCode(code)), false, `control ${String(code)} leaked`);
+  };
+  const agent = makeAgent({ id: "run:1", name: evil("namefallback"), label: evil("agentlabel"), path: "run:1", state: "failed", attemptDetails: [{ attempt: 1, transport: "local", setup: { hookNames: [], model: { provider: "openai", model: "gpt" }, tools: [], cwd: "/repo" }, error: { code: evil("attemptcode"), message: evil("attemptmsg") }, accounting: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } }] });
+  const run = makeRun({ workflowName: evil("workflowname"), phase: evil("phasename"), phaseHistory: [{ phase: evil("phasename"), afterAgent: 0 }], agents: [agent], error: { code: "INTERNAL_ERROR", message: evil("runerror") }, events: [{ type: "warning", message: evil("warnmsg") }] });
+  assertSanitized(formatWorkflowProgress(run, "\u25c7", undefined, Date.now(), true), /workflowname/, /phasename/, /agentlabel/);
+  assertSanitized(formatNavigatorDashboard(run, [], []), /workflowname/, /phasename/, /agentlabel/, /warnmsg/, /runerror/, /attemptcode/, /attemptmsg/);
+  const snapshot = createLaunchSnapshot({ script: "return true;", args: null, metadata: { name: "evil" }, settings: DEFAULT_SETTINGS, models: ["openai/gpt"], tools: [], agentConfigurations: {}, schemas: [] });
+  assertSanitized(formatNavigatorRun({ run, snapshot }, [], []), /workflowname/, /phasename/, /agentlabel/, /warnmsg/, /runerror/, /attemptmsg/);
+  assertSanitized(formatWorkflowPhaseDashboard(run, snapshot, 200).join("\n"), /workflowname/, /phasename/, /agentlabel/, /warnmsg/, /runerror/);
+  const plain = formatNavigatorDashboard(makeRun({ workflowName: "plainworkflow", phase: "plainphase", agents: [makeAgent({ label: "plainlabel" })], events: [{ type: "warning", message: "plainwarning" }], error: { code: "INTERNAL_ERROR", message: "plainerror" } }), [], []);
+  for (const text of ["plainworkflow", "plainphase", "plainlabel", "plainwarning", "plainerror"]) assert.ok(plain.includes(text), text);
+});
+void test("checkpoint, run-id and control renderers sanitize terminal control sequences", () => {
+  const evil = (text: string): string => `\u001b[31m${text}\u001b]8;;https://example.invalid\u0007\u0001\u0085end`;
+  const assertClean = (rendered: string, ...expected: RegExp[]): void => {
+    for (const text of expected) assert.match(rendered, text);
+    assert.doesNotMatch(rendered, /example\.invalid|8;;/);
+    for (const code of [27, 7, 1, 0x85]) assert.equal(rendered.includes(String.fromCharCode(code)), false, `control ${String(code)} leaked`);
+  };
+  const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as unknown as Parameters<typeof workflowControlCall>[2];
+  const checkpoint = { path: "checkpoint/ship", name: evil("checkpointname"), prompt: `${evil("promptline")}\nsecond plain line`, context: { note: `contextnote\u001b[31m` } };
+  assertClean(formatCheckpointReview(checkpoint), /checkpointname/, /promptline/, /second plain line/, /contextnote/);
+  assert.match(formatCheckpointReview(checkpoint), /promptline[^\n]*\nsecond plain line/);
+  const evilRun = makeRun({ id: evil("runid"), cwd: evil("/tmp/repo"), agents: [makeAgent({ tools: [evil("toolname")], model: { provider: evil("provider"), model: evil("model"), thinking: evil("thinking") as NonNullable<AgentRecord["model"]["thinking"]> }, requestedModel: evil("requested") })] });
+  const snapshot = createLaunchSnapshot({ script: "return true;", args: null, metadata: { name: "evil" }, settings: DEFAULT_SETTINGS, models: [evil("launchmodel")], tools: [], agentConfigurations: {}, schemas: [] });
+  assertClean(formatNavigatorDashboard(evilRun, [checkpoint], []), /checkpointname/, /promptline/);
+  assertClean(formatNavigatorRun({ run: evilRun, snapshot }, [checkpoint], []), /runid/, /\/tmp\/repo/, /launchmodel/, /checkpointname/, /promptline/, /toolname/, /provider/, /model/, /requested/, /thinking/);
+  assertClean(workflowControlCall("workflow_status", { runId: evil("runid") }, theme), /runid/);
+  assertClean(workflowControlCall("workflow_respond", { runId: evil("runid"), name: evil("checkpointname"), approved: true }, theme), /runid/, /checkpointname/);
+  assertClean(workflowControlCall("workflow_respond", { runId: evil("runid"), proposalId: evil("proposalid"), approved: false }, theme), /runid/, /proposalid/);
+  assertClean(workflowControlCall("workflow_resume", { runId: evil("runid"), budget: { [evil("dimension")]: { soft: 1 } } }, theme), /dimension/);
+  assertClean(workflowControlResult("workflow_status", { runId: evil("runid") }, { content: [{ type: "text", text: "unused" }], details: { runId: evil("resultid"), state: evil("state"), workflowName: evil("workflowname"), agents: [] } }, true, theme, false), /runid/, /state/, /workflowname/);
+  assertClean(workflowControlResult("workflow_status", {}, { details: { runId: evil("resultid"), state: "running", agents: [] } }, true, theme, false), /resultid/);
+  assertClean(workflowControlResult("workflow_stop", { runId: evil("runid") }, { details: { runId: evil("resultid"), state: "completed", stopped: true, reason: evil("reason") } }, true, theme, false), /runid/, /reason/);
+  assertClean(workflowControlResult("workflow_respond", { runId: evil("runid"), name: evil("checkpointname") }, { details: { runId: evil("resultid"), accepted: true, approved: true, reason: evil("reason"), state: evil("state") } }, true, theme, false), /runid/, /checkpointname/, /reason/, /state/);
+  assertClean(workflowControlResult("workflow_retry", {}, { details: { runId: evil("resultid"), state: "running" } }, true, theme, false), /resultid/);
+  assertClean(workflowControlResult("workflow_status", { runId: evil("runid") }, { content: [{ type: "text", text: `${evil("errormsg")}\nsecond error line` }] }, false, theme, true), /errormsg/, /second error line/);
+  assertClean(formatWorkflowCatalog({ name: evil("functionname"), version: evil("version"), headline: evil("headline"), description: evil("description"), input: { type: "object" }, output: { type: "object" } }, true, theme), /functionname/, /version/, /headline/, /description/);
+  const plainCheckpoint = { path: "checkpoint/ship", name: "ship", prompt: "Ship it?", context: { artifact: "build" } };
+  assert.equal(formatCheckpointReview(plainCheckpoint), 'Name: ship\nPrompt:\nShip it?\nContext:\n{\n  "artifact": "build"\n}');
+  assert.match(workflowControlCall("workflow_status", { runId: "plain-run" }, theme), /plain-run/);
+  assert.match(workflowControlResult("workflow_status", {}, { content: [{ type: "text", text: "plain error" }] }, false, theme, true), /plain error/);
+});
+void test("workflow catalog rejects malformed persisted results without throwing", () => {
+  const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as unknown as Parameters<typeof formatWorkflowCatalog>[2];
+  const invalid = "The workflow catalog returned an invalid result.";
+  const malformed: readonly unknown[] = [
+    { functions: [null] },
+    { functions: [42] },
+    { functions: [{ name: "fn" }] },
+    { functions: [{ name: 42, description: "desc" }] },
+    { functions: [{ name: "fn", description: { text: "desc" } }] },
+    { functions: [{ name: "fn", description: "desc" }], modelAliasEntries: [null] },
+    { functions: [{ name: "fn", description: "desc" }], modelAliasEntries: "settings" },
+    { functions: [{ name: "fn", description: "desc" }], modelAliasEntries: [{ name: 42, kind: "static", provenance: "settings" }] },
+    { name: "fn", version: "1", description: "desc", input: { type: "object" }, output: { type: "object" } },
+    { name: "fn", version: 1, headline: "head", description: "desc", input: { type: "object" }, output: { type: "object" } },
+    { name: "fn", version: "1", headline: 42, description: "desc", input: { type: "object" }, output: { type: "object" } },
+    { name: "fn", version: "1", headline: "head", description: "desc", input: [], output: { type: "object" } },
+  ];
+  for (const value of malformed) for (const expanded of [false, true]) assert.equal(formatWorkflowCatalog(value, expanded, theme), invalid);
+  const validIndex = formatWorkflowCatalog({ functions: [{ name: "fn", description: "desc", input: { type: "object" } }], modelAliasEntries: [{ name: "alias", kind: "static", provenance: "settings" }] }, false, theme);
+  assert.match(validIndex, /fn/);
+  assert.match(validIndex, /desc/);
+  assert.match(validIndex, /alias/);
+  assert.doesNotMatch(validIndex, /invalid result/);
+  assert.match(formatWorkflowCatalog({ name: "fn", version: "1", headline: "head", description: "desc", input: { type: "object" }, output: { type: "object" } }, true, theme), /head/);
 });
 void test("workflow progress shows runtime after the workflow state", () => {
   const run = makeRun({ workflowName: "runtime", usage: { tokens: 0, costUsd: 0, durationMs: 12_345, agentLaunches: 0 } });
@@ -488,23 +570,28 @@ void test("foreground workflow progress reports a shell waiting after agents set
     updates.push(run);
     if (run.activeShells === 1) reportActive();
   }, { cwd: home, hasUI: false, model: { provider: "openai", id: "gpt" }, sessionManager: { getSessionId: () => "session" } });
-  await active;
-  await waitForIssue105(() => existsSync(startedPath));
-  const live = updates.find(({ activeShells }) => activeShells === 1);
-  assert.ok(live);
-  assert.equal(live.agents.every((agent) => agent.state === "completed"), true);
-  assert.deepEqual(live.activeShellsByPhase?.map(({ phaseIndex, active }) => [phaseIndex, active]), [[1, 1]]);
-  assert.equal(live.phaseHistoryIndex, 1);
-  const shellStartedAt = live.activeShellStartedAt;
-  assert.equal(typeof shellStartedAt, "number");
-  assert.ok(typeof shellStartedAt === "number" && shellStartedAt <= Date.now());
-  assert.match(formatWorkflowProgress(live), /\[Phase: verify\] \d+s\n\s{4}.*shell \[running\] \(1 active\)/);
-  writeFileSync(releasePath, "release");
-  const result = await running as { details: { run: PersistedRun } };
-  assert.equal(result.details.run.activeShells, undefined);
-  assert.equal(result.details.run.activeShellStartedAt, undefined);
-  assert.equal(result.details.run.activeShellsByPhase, undefined);
-  assert.equal(updates.some(({ activeShells }) => activeShells === undefined), true);
+  try {
+    await active;
+    await waitForIssue105(() => existsSync(startedPath));
+    const live = updates.find(({ activeShells }) => activeShells === 1);
+    assert.ok(live);
+    assert.equal(live.agents.every((agent) => agent.state === "completed"), true);
+    assert.deepEqual(live.activeShellsByPhase?.map(({ phaseIndex, active }) => [phaseIndex, active]), [[1, 1]]);
+    assert.equal(live.phaseHistoryIndex, 1);
+    const shellStartedAt = live.activeShellStartedAt;
+    assert.equal(typeof shellStartedAt, "number");
+    assert.ok(typeof shellStartedAt === "number" && shellStartedAt <= Date.now());
+    assert.match(formatWorkflowProgress(live), /\[Phase: verify\] \d+s\n\s{4}.*shell \[running\] \(1 active\)/);
+    writeFileSync(releasePath, "release");
+    const result = await running as { details: { run: PersistedRun } };
+    assert.equal(result.details.run.activeShells, undefined);
+    assert.equal(result.details.run.activeShellStartedAt, undefined);
+    assert.equal(result.details.run.activeShellsByPhase, undefined);
+    assert.equal(updates.some(({ activeShells }) => activeShells === undefined), true);
+  } finally {
+    writeFileSync(releasePath, "release");
+    await running.catch(() => undefined);
+  }
 });
 
 void test("foreground workflow reports parallel agent activities together", { timeout: 5000 }, async () => {
@@ -545,10 +632,15 @@ void test("foreground workflow reports parallel agent activities together", { ti
     if (activities.length === 2) combined = true;
     if (seen.has("read") && seen.has("grep")) resolveReported();
   }, { cwd: home, hasUI: false, model: { provider: "openai", id: "gpt" }, sessionManager: { getSessionId: () => "session" } });
-  await reported;
-  release();
-  await execution;
-  assert.equal(combined, true);
+  try {
+    await reported;
+    release();
+    await execution;
+    assert.equal(combined, true);
+  } finally {
+    release();
+    await execution.catch(() => undefined);
+  }
 });
 
 void test("workflow progress keeps each agent to one line with latest tool", () => {

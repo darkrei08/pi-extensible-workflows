@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { initTheme, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { type Container, getCapabilities, setCapabilities, stripTerminalSequences, type Terminal, TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, getCapabilities, setCapabilities, stripTerminalSequences, type Terminal, TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
 import type * as PiTui from "@earendil-works/pi-tui";
 import type { WorkflowProgressStyles } from "../src/host-view.js";
 import { createTranscriptView, type TranscriptView } from "../src/transcript-components.js";
@@ -455,7 +455,9 @@ void test("fallback lines take the theme's colours", () => {
 void test("with thousands of records a live message_update redraws the message without rebuilding the transcript's children, one frame each", () => {
   const { view, ui, text } = setup();
   view.append(Array.from({ length: 3000 }, (_, index) => user(`RECORD-${String(index)}`)));
-  const root = view.component as Container;
+  const component = view.component;
+  assert.ok(component instanceof Container);
+  const root = component;
   let frames = 0;
   ui.requestRender = () => { frames += 1; };
   view.live({ type: "message_start", message: { role: "assistant", content: [] } });
