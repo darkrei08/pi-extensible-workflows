@@ -1217,7 +1217,7 @@ void test("local session can retry after a failed resume", async () => {
     assert.ok(resume);
     await session.suspendForHandoff?.();
     rmSync(sessionFile, { force: true });
-    mkdirSync(sessionFile);
+    mkdirSync(sessionFile, { recursive: true });
     await assert.rejects(resume(), /EISDIR/);
     rmSync(sessionFile, { recursive: true, force: true });
     await assert.doesNotReject(resume());
@@ -1488,7 +1488,7 @@ void test("local transport waits for every in-flight prompt before disposing", a
     events.push(`prompt-end:${text}`);
   };
   AgentSession.prototype.abort = async function () { events.push("abort"); };
-  AgentSession.prototype.dispose = function () { events.push("dispose"); };
+  AgentSession.prototype.dispose = function (this: AgentSession) { events.push("dispose"); Reflect.apply(originalDispose.value as (this: AgentSession) => void, this, []); };
   try {
     const prepared = { cwd: process.cwd(), model: { provider: "openai-codex", model: "gpt-5.6-sol", thinking: "medium" }, tools: [], sessionLabel: "async-multi-dispose-contract" } satisfies import("../src/types.js").PreparedAgentSession;
     const session = await localAgentTransport.createSession(prepared, testTransportContext);

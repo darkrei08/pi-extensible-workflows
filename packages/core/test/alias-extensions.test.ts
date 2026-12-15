@@ -453,7 +453,8 @@ void test("shares the registry between package imports and Pi's jiti loader", ()
 import { createRequire } from "node:module";
 import { join } from "node:path";
 const require = createRequire(import.meta.url);
-const { createJiti } = require(${JSON.stringify(join(process.cwd(), "../../node_modules/@earendil-works/pi-coding-agent/node_modules/jiti"))});
+const piRequire = createRequire(${JSON.stringify(join(process.cwd(), "../../node_modules/@earendil-works/pi-coding-agent/package.json"))});
+const { createJiti } = piRequire("jiti");
 const native = await import(${JSON.stringify(pathToFileURL(join(process.cwd(), "dist/src/index.js")).href)});
 const jiti = createJiti(import.meta.url, { moduleCache: false, tryNative: false });
 const source = await jiti.import(${JSON.stringify(join(process.cwd(), "src/index.ts"))});
@@ -520,7 +521,7 @@ void test("a replayed registered function returns the original evidence record, 
   const execute = (store: RunStore, runId: string, fail: boolean) => {
     const controller = new AbortController();
     const bridge = withWorkflowFunctions({ evidence: async (content) => store.saveEvidence(content), tool: async (identifier, args) => identifier !== "read" ? assert.fail(`unexpected tool ${identifier}`) : scriptToolValue(readTool, { result: { content: [{ type: "text", text: readFileSync(typeof args.path === "string" ? args.path : assert.fail("path must be a string"), "utf8") }] }, isError: false } as unknown as Parameters<typeof scriptToolValue>[1]) }, store, workflowRunContext(cwd, "session", runId, { name: "evidence-retry" }, null, controller.signal), registry);
-    return runWorkflow(script.replace("args.fail", String(fail)), null, bridge).result;
+    return runWorkflow(script, { fail }, bridge).result;
   };
   const source = new RunStore(cwd, "session", "run-a", home);
   await source.create({ id: "run-a", workflowName: "evidence-retry", cwd, sessionId: "session", state: "failed", agents: [], agentSessions: [] }, snapshot);
