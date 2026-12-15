@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { createServer } from "node:net";
 import type { Socket } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createExtensionRuntime, ExtensionRunner, ModelRegistry, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { AgentEndEvent, AgentStartEvent, ExtensionAPI, ExtensionContext, ExtensionToolContext, InlineExtension, SessionShutdownEvent, SessionStartEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import {
@@ -72,6 +72,9 @@ type PaneHandle = { pane: string; monitor: Promise<"closed" | "exited" | "idle" 
 type HerdrBreadcrumbIdentity = Omit<AgentIdentity, "structuralPath"> & { structuralPath?: readonly string[] };
 type CompletedSessionContext = { attempt?: { setup?: { cwd?: string } }; run?: { cwd?: string } };
 type HerdrAttemptActionContext = AgentAttemptActionContext | StandaloneAgentAttemptActionContext;
+// After aborting pending launches, disposal grants signal-aware launches this long to settle;
+// a launch that never settles must not keep the session open.
+const LAUNCH_DISPOSAL_GRACE_MS = 250;
 export interface HerdrExtensionOptions { env?: NodeJS.ProcessEnv; runner?: HerdrCommandRunner; workspaces?: WorkspaceManager; agentDir?: string }
 type HerdrExtensionOverrides = Pick<HerdrExtensionOptions, "env" | "runner" | "workspaces">;
 export interface HerdrExtension extends WorkflowExtension { agentAttemptActions: { openSession: AgentAttemptAction; openLiveSession: AgentAttemptAction }; agentSetupHooks: { fullyInspectable: AgentSetupHook } }
@@ -149,6 +152,8 @@ function materializeSessionForHandoff(session: HerdrSession, prepared: Readonly<
   const header = manager.getHeader();
   if (!header) throw new Error("Herdr cannot materialize a workflow session without a session header.");
   const content = [header, ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+  // pi-coding-agent 1.10 creates the session file lazily on the first message, so its directory may not exist yet.
+  mkdirSync(dirname(path), { recursive: true });
   try { writeFileSync(path, content, { encoding: "utf8", flag: "wx", mode: 0o600 }); }
   catch (error) { if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST") throw error; }
 }
@@ -179,7 +184,7 @@ async function createBridgeContext(session: HerdrSession, prepared: Readonly<Pre
       if (property === "modelRegistry") return current?.modelRegistry ?? modelRegistry;
       if (property === "thinkingLevel") return prepared.model.thinking;
       if (property === "isIdle") return () => false;
-      if (property === "isProjectTrusted") return () => prepared.resourcePolicy?.projectTrusted ?? true;
+      if (property === "isProjectTrusted") return () => prepared.resourcePolicy?.projectTrusted ?? false;
       if (property === "signal") return signal;
       if (property === "abort") return abort;
       const reflected: unknown = Reflect.get(target, property, receiver);
@@ -196,6 +201,13 @@ function inlineFactorySource(extension: InlineExtension): string {
   if (!factory) throw new Error("Herdr live sessions cannot transfer an invalid inline extension factory.");
   const source = Function.prototype.toString.call(factory);
   if (source.includes("[native code]")) throw new Error("Herdr live sessions cannot transfer a native inline extension factory.");
+  // Method shorthand (`factory(pi) { ... }`) is an object member, not an expression, so embedding it
+  // in the generated factories array would be a syntax error in the child. Wrap it in an object literal
+  // and read the method back, which preserves sync, async, and generator factories.
+  const method = /^(?:async\s+)?\*?\s*([A-Za-z_$][\w$]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*\(/.exec(source.trim());
+  const methodName = method?.[1] ?? "";
+  // `function`/`async` as the captured name mean a function or async-arrow expression, not a method.
+  if (methodName !== "" && methodName !== "function" && methodName !== "async") return `({${source.trim()}}).${/^[A-Za-z_$]/.test(methodName) ? methodName : `[${methodName}]`}`;
   return source;
 }
 function createInlineExtensionBridge(prepared: Readonly<PreparedAgentSession>): ExtensionBridge | undefined {
@@ -229,7 +241,7 @@ async function createToolBridge(session: HerdrSession, prepared: Readonly<Prepar
   const bridgeDirectory = mkdtempSync(join(tmpdir(), "pi-herdr-tools-"));
   const socketPath = join(bridgeDirectory, "bridge.sock");
   const extensionPath = join(bridgeDirectory, "bridge.mjs");
-  const source = `import net from "node:net";\nconst socketPath = ${JSON.stringify(socketPath)};\nconst tools = ${JSON.stringify(specs)};\nfunction callTool(toolCallId, name, params, signal, onUpdate) {\n  return new Promise((resolve, reject) => {\n    const socket = net.createConnection(socketPath);\n    let buffer = "";\n    let settled = false;\n    const finish = (error, value) => { if (settled) return; settled = true; signal?.removeEventListener("abort", abort); socket.destroy(); error ? reject(error) : resolve(value); };\n    const abort = () => finish(new Error("Herdr tool call aborted"));\n    socket.setEncoding("utf8");\n    socket.on("connect", () => socket.write(JSON.stringify({ toolCallId, name, params }) + "\\n"));\n    socket.on("data", (chunk) => { buffer += chunk.toString(); let newline; while ((newline = buffer.indexOf("\\n")) >= 0) { const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1); if (!line) continue; let message; try { message = JSON.parse(line); } catch { continue; } if (message.type === "update") onUpdate?.(message.value); else if (message.type === "error") finish(new Error(message.error)); else if (message.type === "result") finish(undefined, message.value); } });\n    socket.on("error", (error) => finish(error));\n    socket.on("close", () => finish(new Error("Herdr tool bridge closed")));\n    signal?.addEventListener("abort", abort, { once: true });\n  });\n}\nfunction reportSettled() {\n  return new Promise((resolve) => {\n    const socket = net.createConnection(socketPath);\n    let buffer = "";\n    let finished = false;\n    const finish = () => { if (finished) return; finished = true; socket.destroy(); resolve(); };\n    socket.setEncoding("utf8");\n    socket.on("connect", () => socket.write(JSON.stringify({ type: "agent_settled" }) + "\\n"));\n    socket.on("data", (chunk) => { buffer += chunk.toString(); let newline; while ((newline = buffer.indexOf("\\n")) >= 0) { const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1); if (!line) continue; try { if (JSON.parse(line).type === "ack") finish(); } catch {} } });\n    socket.on("error", finish);\n    socket.on("close", finish);\n  });\n}\nexport default function(pi) { for (const tool of tools) pi.registerTool({ ...tool, async execute(toolCallId, params, signal, onUpdate) { return callTool(toolCallId, tool.name, params, signal, onUpdate); } }); pi.on("agent_settled", reportSettled); }\n`;
+  const source = `import net from "node:net";\nconst socketPath = ${JSON.stringify(socketPath)};\nconst tools = ${JSON.stringify(specs)};\nfunction callTool(toolCallId, name, params, signal, onUpdate) {\n  return new Promise((resolve, reject) => {\n    if (signal?.aborted) { reject(new Error("Herdr tool call aborted")); return; }\n    const socket = net.createConnection(socketPath);\n    let buffer = "";\n    let settled = false;\n    const finish = (error, value) => { if (settled) return; settled = true; signal?.removeEventListener("abort", abort); socket.destroy(); error ? reject(error) : resolve(value); };\n    const abort = () => finish(new Error("Herdr tool call aborted"));\n    socket.setEncoding("utf8");\n    socket.on("connect", () => socket.write(JSON.stringify({ toolCallId, name, params }) + "\\n"));\n    socket.on("data", (chunk) => { buffer += chunk.toString(); let newline; while ((newline = buffer.indexOf("\\n")) >= 0) { const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1); if (!line) continue; let message; try { message = JSON.parse(line); } catch { continue; } if (message.type === "update") onUpdate?.(message.value); else if (message.type === "error") finish(new Error(message.error)); else if (message.type === "result") finish(undefined, message.value); } });\n    socket.on("error", (error) => finish(error));\n    socket.on("close", () => finish(new Error("Herdr tool bridge closed")));\n    signal?.addEventListener("abort", abort, { once: true });\n  });\n}\nfunction reportSettled() {\n  return new Promise((resolve) => {\n    const socket = net.createConnection(socketPath);\n    let buffer = "";\n    let finished = false;\n    const finish = () => { if (finished) return; finished = true; socket.destroy(); resolve(); };\n    socket.setEncoding("utf8");\n    socket.on("connect", () => socket.write(JSON.stringify({ type: "agent_settled" }) + "\\n"));\n    socket.on("data", (chunk) => { buffer += chunk.toString(); let newline; while ((newline = buffer.indexOf("\\n")) >= 0) { const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1); if (!line) continue; try { if (JSON.parse(line).type === "ack") finish(); } catch {} } });\n    socket.on("error", finish);\n    socket.on("close", finish);\n  });\n}\nexport default function(pi) { for (const tool of tools) pi.registerTool({ ...tool, async execute(toolCallId, params, signal, onUpdate) { return callTool(toolCallId, tool.name, params, signal, onUpdate); } }); pi.on("agent_settled", reportSettled); }\n`;
   writeFileSync(extensionPath, source, { encoding: "utf8", mode: 0o600 });
   const sockets = new Set<Socket>();
   let markSettled = (): void => {};
@@ -250,6 +262,7 @@ async function createToolBridge(session: HerdrSession, prepared: Readonly<Prepar
         const definition = definitions.find(({ name }) => name === request.name);
         if (!definition) { send({ type: "error", error: `Unknown Herdr tool: ${request.name}` }); return; }
         if (!bridgeContext) { send({ type: "error", error: "Herdr tool bridge context is unavailable" }); return; }
+        if (controller.signal.aborted) throw new Error("Herdr tool call aborted");
         const result = await definition.execute(request.toolCallId, request.params, controller.signal, (update: unknown) => { send({ type: "update", value: update }); }, bridgeContext(controller.signal, () => { controller.abort(); }));
         send({ type: "result", value: result });
       } catch (error) {
@@ -262,7 +275,12 @@ async function createToolBridge(session: HerdrSession, prepared: Readonly<Prepar
     socket.on("close", close);
     socket.on("error", close);
   });
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socketPath, () => { server.removeListener("error", reject); resolve(); }); });
+  try {
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socketPath, () => { server.removeListener("error", reject); resolve(); }); });
+  } catch (error) {
+    rmSync(bridgeDirectory, { recursive: true, force: true });
+    throw error;
+  }
   let closed = false;
   return { extensionPath, settled, async close() {
     if (closed) return;
@@ -341,12 +359,17 @@ async function launchPane({ session, prepared, identity, run, attempt, runner, f
   let inlineBridge: ExtensionBridge | undefined;
   let commandFiles: CommandFiles | undefined;
   let pane: string | undefined;
+  let closeCreated: (() => Promise<void>) | undefined;
   try {
     inlineBridge = createInlineExtensionBridge(prepared);
     const selectedContextFiles = prepared.contextFiles === undefined ? undefined : session.getHerdrContextFiles?.() ?? [];
     commandFiles = createCommandFiles(prepared, prompt, directPrompt, selectedContextFiles);
     const bridges = [inlineBridge, bridge].filter((value): value is ExtensionBridge => Boolean(value));
     const command = commandFiles.command(sessionCommand(session, prepared, prompt, bridges, commandFiles, directPrompt));
+    // Own cancellation: an already-aborted launch must not open (and start) a pane.
+    // The signal state can change while launches await, so read it through a helper each time.
+    const launchAborted = (): boolean => signal.aborted;
+    if (launchAborted()) throw new Error("Herdr pane launch aborted");
     let opened: HerdrCommandResult;
     if (fullyInspectable) {
       if (!workspaces || !run) throw new Error("Herdr fully inspectable mode is missing its workspace context.");
@@ -363,6 +386,7 @@ async function launchPane({ session, prepared, identity, run, attempt, runner, f
       remoteClosed = true;
       await runner(fullyInspectable && typeof opened !== "string" ? ["tab", "close", opened.tabId] : ["pane", "close", openedPane]).catch(() => undefined);
     };
+    closeCreated = closeRemote;
     const reporter = createHerdrAgentReporter(openedPane, label, runner);
     const reference = session.reference;
     const path = sessionPath(reference);
@@ -375,14 +399,18 @@ async function launchPane({ session, prepared, identity, run, attempt, runner, f
     }
     const monitorController = new AbortController();
     const abortMonitor = (): void => { monitorController.abort(); };
-    if (signal.aborted) abortMonitor();
+    if (launchAborted()) abortMonitor();
     else signal.addEventListener("abort", abortMonitor, { once: true });
     let cleanup: Promise<void> | undefined;
+    // Best-effort sequential cleanup: a failing step (for example a rejecting release) must not
+    // skip the tool bridge, inline extension, or temp-file cleanup that follows it.
     const closeResources = (): Promise<void> => cleanup ??= (async () => {
-      await reporter.release();
-      await bridge.close();
-      await inlineBridge?.close();
-      await commandFiles?.close();
+      const errors: unknown[] = [];
+      for (const step of [() => reporter.release(), () => bridge.close(), () => inlineBridge?.close(), () => commandFiles?.close()]) {
+        try { await step(); } catch (error) { errors.push(error); }
+      }
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, "Herdr pane cleanup failed");
     })();
     const monitor = waitForHerdrPane(openedPane, runner, { signal: monitorController.signal, ...(bridge.settled ? { settled: bridge.settled } : {}), ...(prepared.piRuntime?.entrypoint ? { originatingEntrypoint: prepared.piRuntime.entrypoint } : {}), ...(onStatus ? { onStatus } : {}) }).then(async (reason) => {
       await closeRemote();
@@ -395,7 +423,8 @@ async function launchPane({ session, prepared, identity, run, attempt, runner, f
     }).finally(() => { signal.removeEventListener("abort", abortMonitor); });
     return { pane: openedPane, monitor, reporter, closeRemote, close: async () => { monitorController.abort(); await monitor.then(() => undefined, () => undefined); } };
   } catch (error) {
-    if (pane && !fullyInspectable) await runner(["pane", "close", pane]).catch(() => undefined);
+    if (closeCreated) await closeCreated().catch(() => undefined);
+    else if (pane) await runner(["pane", "close", pane]).catch(() => undefined);
     await bridge.close();
     await inlineBridge?.close();
     await commandFiles?.close();
@@ -409,13 +438,18 @@ function herdrTransport(agent: AgentSetup, context: Readonly<AgentSetupContext>,
     id: "herdr",
     async createSession(prepared, sessionContext) {
       const session: HerdrSession = await local.createSession(prepared, sessionContext);
-      const suspendAndLaunch = async (prompt: string | undefined): Promise<PaneHandle> => {
+      // One controller for the session: disposal aborts it, and it must outlive each launch
+      // because the pane monitor keeps listening on the launch signal after the launch settles.
+      const launchController = new AbortController();
+      if (sessionContext.signal.aborted) launchController.abort();
+      else sessionContext.signal.addEventListener("abort", () => { launchController.abort(); }, { once: true });
+      const suspendAndLaunch = async (prompt: string | undefined, signal: AbortSignal): Promise<PaneHandle> => {
         let suspended = false;
         try {
           if (session.suspendForHandoff) { await session.suspendForHandoff(); suspended = true; }
           else { await session.abort(); suspended = true; }
           materializeSessionForHandoff(session, prepared);
-          return await launchPane({ session, prepared, identity: context.identity, run: context.run, attempt: sessionContext.attempt, runner, fullyInspectable, env, signal: sessionContext.signal, prompt, workspaces, tuiIndex: context.tuiIndex, tuiLabel: context.tuiLabel });
+          return await launchPane({ session, prepared, identity: context.identity, run: context.run, attempt: sessionContext.attempt, runner, fullyInspectable, env, signal, prompt, workspaces, tuiIndex: context.tuiIndex, tuiLabel: context.tuiLabel });
         } catch (error) {
           if (suspended) { try { await session.resumeFromHandoff?.(); } catch { /* Preserve the pane launch failure. */ } }
           throw error;
@@ -430,8 +464,8 @@ function herdrTransport(agent: AgentSetup, context: Readonly<AgentSetupContext>,
         // Joined callers share the first launch; the executor normally serializes prompts, so later text is not sent separately.
         if (sharedLaunch) return sharedLaunch;
         const next = (async () => {
-          try { return await suspendAndLaunch(prompt); }
-          catch (error) { if (!retry || isDisposed()) throw error; return suspendAndLaunch(prompt); }
+          try { return await suspendAndLaunch(prompt, launchController.signal); }
+          catch (error) { if (!retry || isDisposed() || launchController.signal.aborted) throw error; return await suspendAndLaunch(prompt, launchController.signal); }
         })();
         sharedLaunch = next;
         inFlight.add(next);
@@ -487,15 +521,37 @@ function herdrTransport(agent: AgentSetup, context: Readonly<AgentSetupContext>,
           }
           return assistant ? { assistant } : {};
         },
-        async abort() { await session.abort(); },
+        async abort() {
+          // Attempt the local abort and the remote pane closure independently: a rejecting
+          // local abort must not leave the remote agent running.
+          let failed = false;
+          let failure: unknown;
+          try { await session.abort(); } catch (error) { failed = true; failure = error; }
+          // Also stop the remote agent: closing the pane ends its work, and closing the handle
+          // aborts the monitor so a pending prompt settles instead of waiting on a dead pane.
+          const current = active;
+          if (current) {
+            await current.closeRemote();
+            await current.close();
+            if (active === current) active = undefined;
+          }
+          if (failed) throw failure;
+        },
         async dispose() {
           if (disposal) { await disposal; return; }
           disposed = true;
           disposal = (async () => {
+            launchController.abort();
             const pendingLaunches = [...inFlight];
             if (pendingLaunches.length > 0) {
-              const results = await Promise.allSettled(pendingLaunches);
-              if (!active) { for (const result of results) { if (result.status === "fulfilled") { active = result.value; break; } } }
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              const grace = new Promise<undefined>((resolve) => { timer = setTimeout(() => { resolve(undefined); }, LAUNCH_DISPOSAL_GRACE_MS); });
+              const results = await Promise.race([Promise.allSettled(pendingLaunches), grace]);
+              if (timer !== undefined) clearTimeout(timer);
+              if (results === undefined) {
+                // The launch outlived disposal: close its pane if it ever lands, without blocking here.
+                for (const pending of pendingLaunches) void pending.then(async (handle) => { await handle.closeRemote().catch(() => undefined); await handle.close().catch(() => undefined); }, () => undefined);
+              } else if (!active) { for (const result of results) { if (result.status === "fulfilled") { active = result.value; break; } } }
             }
             if (active) {
               await active.closeRemote();

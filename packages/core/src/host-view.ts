@@ -3,7 +3,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { type AwaitingCheckpoint, type PersistedRun, type RunStore, type WorktreeReference } from "./persistence.js";
 import { budgetUsage } from "./budget.js";
 import { formatCost, formatTokens } from "./background-widget.js";
-import { BUDGET_DIMENSIONS, HARD_TERMINAL_RUN_STATES, SETTLED_AGENT_STATES, WORKFLOW_AGENT_STALL_THRESHOLD_MS, sumAccounting, zeroAccounting, type AgentAccounting, type AgentAttemptAction, type AgentAttemptActionContext, type AgentRecord, type LaunchSnapshot, type StandaloneAgentAttemptActionContext, type WorkflowCatalogFunction, type WorkflowCatalogIndex, type WorkflowPhaseRecord } from "./types.js";
+import { BUDGET_DIMENSIONS, HARD_TERMINAL_RUN_STATES, SETTLED_AGENT_STATES, WORKFLOW_AGENT_STALL_THRESHOLD_MS, sumAccounting, zeroAccounting, type AgentAccounting, type AgentAttemptAction, type AgentAttemptActionContext, type AgentRecord, type LaunchSnapshot, type StandaloneAgentAttemptActionContext, type WorkflowCatalogFunction, type WorkflowCatalogIndex, type WorkflowCatalogIndexFunction, type WorkflowPhaseRecord } from "./types.js";
 import { object, sanitizeDisplayText } from "./utils.js";
 import {
   WORKFLOW_PHASE_STATES,
@@ -35,7 +35,7 @@ function agentGroupKey(agent: AgentRecord): string { return JSON.stringify([agen
 function agentGroupLabel(agents: readonly AgentRecord[]): string {
   const structural = agents[0]?.structuralPath ?? [];
   const breadcrumbs = [...new Set(agents.map((agent) => agent.parentBreadcrumb).filter((value): value is string => Boolean(value)))];
-  return [...(structural.length ? [structural.join(" > ")] : []), ...(breadcrumbs.length === 1 ? breadcrumbs : breadcrumbs.length ? [breadcrumbs.join(" | ")] : [])].join(" > ") || "Agents";
+  return [...(structural.length ? [sanitizeDisplayText(structural.join(" > "))] : []), ...(breadcrumbs.length === 1 ? breadcrumbs.map((breadcrumb) => sanitizeDisplayText(breadcrumb)) : breadcrumbs.length ? [sanitizeDisplayText(breadcrumbs.join(" | "))] : [])].join(" > ") || "Agents";
 }
 function agentGroups(agents: readonly AgentRecord[], allAgents: readonly AgentRecord[] = agents): AgentGroup[] {
   const byId = new Map(allAgents.map((agent) => [agent.id, agent]));
@@ -110,7 +110,8 @@ function workflowLogLines(run: PersistedRun, styles: WorkflowProgressStyles, exp
   const events = (run.events ?? []).filter((event) => event.type === "log");
   if (!events.length) return [];
   const indent = " ".repeat(11);
-  const visualLines = events.flatMap((event) => event.message.split("\n").flatMap((message, lineIndex) => {
+  const visualLines = events.flatMap((event) => event.message.split("\n").flatMap((line, lineIndex) => {
+    const message = sanitizeDisplayText(line);
     const prefix = lineIndex === 0 ? `  ${styles.dim(formatLogTimestamp(event.timestamp))} ` : indent;
     if (width === undefined) return [`${prefix}${message}`];
     const chunks = truncateToVisualLines(message, Number.MAX_SAFE_INTEGER, Math.max(1, width - 11), 0).visualLines;
@@ -202,8 +203,8 @@ function workflowProgressLines(run: PersistedRun, spinner: string, styles: Workf
   const done = run.agents.filter((agent) => SETTLED_AGENT_STATES.has(agent.state)).length;
   const workflowIcon = runStateGlyph(run.state, spinner);
   const iconStyle = workflowIconStyle(run.state, styles);
-  const header = styles.bold(styles.accent(`Workflow: ${run.workflowName} (${String(done)}/${String(run.agents.length)} done)`));
-  const state = progressStyleForState(run.state, styles)(`[${run.state}]`);
+  const header = styles.bold(styles.accent(`Workflow: ${sanitizeDisplayText(run.workflowName)} (${String(done)}/${String(run.agents.length)} done)`));
+  const state = progressStyleForState(run.state, styles)(`[${sanitizeDisplayText(run.state)}]`);
   const usageStats = run.usage ? [formatTokens(run.usage.tokens), formatCost(run.usage.costUsd)].filter(Boolean).join(" · ") : "";
   const runtime = run.usage ? ` runtime=${formatWorkflowRuntime(run.usage.durationMs)}` : "";
   const lines = [`${iconStyle(workflowIcon)} ${header} ${state}${usageStats ? ` ${usageStats}` : ""}${runtime}`];
@@ -221,10 +222,10 @@ function workflowProgressLines(run: PersistedRun, spinner: string, styles: Workf
     const indent = "  ".repeat((grouped ? 2 : 1) + depth);
     const idleSpinner = agent.state === "running" && !agentActivityLabel(agent) ? styles.accent(spinner) : "";
     const activity = SETTLED_AGENT_STATES.has(agent.state) ? "" : [idleSpinner, formatAgentActivity(agent, spinner, styles, now)].filter(Boolean).join(" ");
-    const name = grouped ? agent.label ?? agent.name : styledAgentBreadcrumb(agent, byId, styles);
+    const name = grouped ? sanitizeDisplayText(agent.label ?? agent.name) : styledAgentBreadcrumb(agent, byId, styles);
     const state = progressStyleForState(agent.state, styles);
     const detail = expanded ? formatWorkflowAgentDetail(agent, now) : "";
-    return `${indent}#${String((position.get(agent) ?? 0) + 1)} ${state(icon)} ${name} ${state(`[${agent.state}]`)}${activity ? ` ${activity}` : ""}${detail ? ` ${detail}` : ""}`;
+    return `${indent}#${String((position.get(agent) ?? 0) + 1)} ${state(icon)} ${name} ${state(`[${sanitizeDisplayText(agent.state)}]`)}${activity ? ` ${activity}` : ""}${detail ? ` ${detail}` : ""}`;
   }, run.agents, (label) => styles.muted(label)).map((line) => nested ? `  ${line}` : line);
   const phases = run.phaseHistory?.length ? run.phaseHistory : run.phase ? [{ phase: run.phase, afterAgent: 0 }] : [];
   if (scopedShells) {
@@ -278,12 +279,12 @@ function workflowProgressLines(run: PersistedRun, spinner: string, styles: Workf
     const duration = phaseDuration(run, phases, phaseIndex, phaseAgents, now);
     // Outside the expanded view, finished phases that ran no agents and have no live shell get their own line only while they fit.
     if (!expanded && !emptyPhases && next && !phaseAgents.length && !shellLine) {
-      empty = empty ? { ...empty, last: phase.phase, count: empty.count + 1, duration: empty.duration + (duration ?? 0) } : { first: phase.phase, last: phase.phase, count: 1, duration: duration ?? 0 };
+      empty = empty ? { ...empty, last: sanitizeDisplayText(phase.phase), count: empty.count + 1, duration: empty.duration + (duration ?? 0) } : { first: sanitizeDisplayText(phase.phase), last: sanitizeDisplayText(phase.phase), count: 1, duration: duration ?? 0 };
       continue;
     }
     flushEmpty();
     const summary = next && (shown || phaseIndex + 1 < summarized) ? phaseSummary(phaseAgents, styles, duration) : duration === undefined ? "" : styles.muted(formatWorkflowRuntime(duration));
-    lines.push(`  ${styles.muted(`[Phase: ${phase.phase}]`)}${summary ? ` ${summary}` : ""}`);
+    lines.push(`  ${styles.muted(`[Phase: ${sanitizeDisplayText(phase.phase)}]`)}${summary ? ` ${summary}` : ""}`);
     if (shellLine) lines.push(`    ${shellLine}`);
     nested = true;
   }
@@ -325,26 +326,26 @@ export function workflowCatalogBlock(text: string, expanded: boolean) {
 function controlString(value: unknown): string | undefined { return typeof value === "string" && value.trim() ? value : undefined; }
 function controlValue(value: unknown): string {
   if (value === null) return "removed";
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return String(value);
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return sanitizeDisplayText(String(value));
   const json = JSON.stringify(value);
-  return typeof json === "string" ? json : "unknown";
+  return typeof json === "string" ? sanitizeDisplayText(json) : "unknown";
 }
-function controlTitle(name: string, theme: Theme): string { return theme.fg("toolTitle", theme.bold(name)); }
+function controlTitle(name: string, theme: Theme): string { return theme.fg("toolTitle", theme.bold(sanitizeDisplayText(name))); }
 function controlState(state: string, theme: Theme): string {
   const color = state === "completed" || state === "running" || state === "stopped" ? "success" : state === "failed" || state === "unknown" ? "error" : state === "budget_exhausted" || state === "awaiting_approval" ? "warning" : "accent";
-  return theme.fg(color, state);
+  return theme.fg(color, sanitizeDisplayText(state));
 }
 function controlAction(action: string, theme: Theme): string {
   const color = /approved|completed|stopped|started|resumed/.test(action) ? "success" : /rejected|failed/.test(action) ? "error" : "warning";
-  return theme.fg(color, action);
+  return theme.fg(color, sanitizeDisplayText(action));
 }
 function budgetPatchEntries(value: unknown): string[] {
   if (!object(value)) return value === undefined ? [] : [controlValue(value)];
   return Object.entries(value).map(([dimension, limits]) => {
-    if (limits === null) return `${dimension}=removed`;
-    if (!object(limits)) return `${dimension}=${controlValue(limits)}`;
+    if (limits === null) return `${sanitizeDisplayText(dimension)}=removed`;
+    if (!object(limits)) return `${sanitizeDisplayText(dimension)}=${controlValue(limits)}`;
     const parts = ["soft", "hard"].filter((key) => Object.prototype.hasOwnProperty.call(limits, key)).map((key) => `${key}=${controlValue(limits[key])}`);
-    return `${dimension} ${parts.join(" ")}`;
+    return `${sanitizeDisplayText(dimension)} ${parts.join(" ")}`;
   });
 }
 function budgetPatchSummary(value: unknown): string {
@@ -353,13 +354,13 @@ function budgetPatchSummary(value: unknown): string {
 }
 function budgetPatchDetails(value: unknown, theme: Theme): string[] {
   const entries = budgetPatchEntries(value);
-  return entries.length ? [theme.fg("accent", theme.bold("Budget patch")), ...entries.map((entry) => `  ${theme.fg("toolOutput", entry)}`)] : [];
+  return entries.length ? [theme.fg("accent", theme.bold("Budget patch")), ...entries.map((entry) => `  ${theme.fg("toolOutput", sanitizeDisplayText(entry))}`)] : [];
 }
 export function workflowControlCall(name: string, args: Record<string, unknown>, theme: Theme): string {
-  const runId = controlString(args.runId) ?? "(missing run ID)";
+  const runId = sanitizeDisplayText(controlString(args.runId) ?? "(missing run ID)");
   if (name === "workflow_respond") {
     const proposalId = controlString(args.proposalId);
-    const target = proposalId ? `budget proposal ${proposalId}` : `checkpoint ${controlString(args.name) ?? "(missing name)"}`;
+    const target = proposalId ? `budget proposal ${sanitizeDisplayText(proposalId)}` : `checkpoint ${sanitizeDisplayText(controlString(args.name) ?? "(missing name)")}`;
     const decision = args.approved === true ? "approve" : "reject";
     return [`${controlTitle(name, theme)} ${theme.fg("accent", runId)}`, `${theme.fg("muted", target)} · ${controlAction(decision, theme)}`].join("\n");
   }
@@ -370,12 +371,12 @@ export function workflowControlCall(name: string, args: Record<string, unknown>,
 }
 export function workflowControlResult(name: string, args: Record<string, unknown>, result: CatalogToolResult, expanded: boolean, theme: Theme, isError: boolean): string {
   if (isError) {
-    const text = result.content?.filter(({ type }) => type === "text").map(({ text }) => text ?? "").join("\n").trim();
-    return theme.fg("error", text || `The ${name} tool failed.`);
+    const text = result.content?.filter(({ type }) => type === "text").map(({ text }) => text ?? "").join("\n").trim().split("\n").map((line) => sanitizeDisplayText(line)).join("\n");
+    return theme.fg("error", text || `The ${sanitizeDisplayText(name)} tool failed.`);
   }
   const value = catalogResultValue(result);
-  if (!object(value)) return theme.fg("error", `The ${name} tool returned an invalid result.`);
-  const runId = controlString(args.runId) ?? controlString(value.runId) ?? "(unknown)";
+  if (!object(value)) return theme.fg("error", `The ${sanitizeDisplayText(name)} tool returned an invalid result.`);
+  const runId = sanitizeDisplayText(controlString(args.runId) ?? controlString(value.runId) ?? "(unknown)");
   const title = controlTitle(name, theme);
   if (name === "workflow_stop") {
     const state = controlString(value.state) ?? "unknown";
@@ -387,11 +388,11 @@ export function workflowControlResult(name: string, args: Record<string, unknown
     const state = controlString(value.state) ?? "unknown";
     const workflowName = controlString(value.workflowName);
     const agents = Array.isArray(value.agents) ? value.agents.length : 0;
-    if (!expanded) return [title, `Run ${theme.fg("accent", runId)} · ${controlState(state, theme)}`, ...(workflowName ? [workflowName] : [])].join("\n");
-    return [title, `Run: ${theme.fg("accent", runId)}`, ...(workflowName ? [`Workflow: ${theme.fg("toolOutput", workflowName)}`] : []), `State: ${controlState(state, theme)}`, `Agents: ${String(agents)}`].join("\n");
+    if (!expanded) return [title, `Run ${theme.fg("accent", runId)} · ${controlState(state, theme)}`, ...(workflowName ? [sanitizeDisplayText(workflowName)] : [])].join("\n");
+    return [title, `Run: ${theme.fg("accent", runId)}`, ...(workflowName ? [`Workflow: ${theme.fg("toolOutput", sanitizeDisplayText(workflowName))}`] : []), `State: ${controlState(state, theme)}`, `Agents: ${String(agents)}`].join("\n");
   }
   if (name === "workflow_retry") {
-    const childRunId = controlString(value.runId) ?? "(unknown)";
+    const childRunId = sanitizeDisplayText(controlString(value.runId) ?? "(unknown)");
     const state = controlString(value.state) ?? "unknown";
     const action = state === "completed" ? "completed" : "started";
     if (!expanded) return [title, `Source ${theme.fg("accent", runId)}`, `Child ${theme.fg("accent", childRunId)} · ${controlState(state, theme)} · ${controlAction(action, theme)}`].join("\n");
@@ -399,24 +400,28 @@ export function workflowControlResult(name: string, args: Record<string, unknown
   }
   if (name === "workflow_resume") {
     const state = controlString(value.state) ?? "unknown";
-    const proposalId = controlString(value.proposalId);
+    const proposalIdRaw = controlString(value.proposalId);
+    const proposalId = proposalIdRaw ? sanitizeDisplayText(proposalIdRaw) : undefined;
     const action = state === "awaiting_approval" ? "approval required" : state === "running" ? "resumed" : state === "completed" ? "completed" : "no change";
     if (!expanded) return [title, `Run ${theme.fg("accent", runId)} · ${controlState(state, theme)} · ${controlAction(action, theme)}`, ...(proposalId ? [`Proposal ${theme.fg("accent", proposalId)}`] : [])].join("\n");
     return [title, `Run: ${theme.fg("accent", runId)}`, `State: ${controlState(state, theme)}`, `Action: ${controlAction(action, theme)}`, ...(proposalId ? [`Proposal: ${theme.fg("accent", proposalId)}`] : []), ...budgetPatchDetails(args.budget, theme)].join("\n");
   }
-  const proposalId = controlString(args.proposalId);
-  const checkpointName = controlString(args.name);
+  const proposalIdRaw = controlString(args.proposalId);
+  const proposalId = proposalIdRaw ? sanitizeDisplayText(proposalIdRaw) : undefined;
+  const checkpointNameRaw = controlString(args.name);
+  const checkpointName = checkpointNameRaw ? sanitizeDisplayText(checkpointNameRaw) : undefined;
   const target = proposalId ? `Budget proposal ${theme.fg("accent", proposalId)}` : `Checkpoint ${theme.fg("accent", checkpointName ?? "(missing)")}`;
   const accepted = value.accepted === true;
   const approved = value.approved === true;
-  const reason = controlString(value.reason);
+  const reasonRaw = controlString(value.reason);
+  const reason = reasonRaw ? sanitizeDisplayText(reasonRaw) : undefined;
   const action = reason === "proposal_not_pending" ? "not pending" : reason === "checkpoint" && !accepted ? "not pending" : approved ? "approved" : "rejected";
   const state = controlString(value.state);
   if (!expanded) return [title, target, `Run ${theme.fg("accent", runId)} · ${controlAction(action, theme)}${state ? ` · ${controlState(state, theme)}` : ""}`].join("\n");
   return [title, `Run: ${theme.fg("accent", runId)}`, `Target: ${target}`, `Action: ${controlAction(action, theme)}`, ...(state ? [`State: ${controlState(state, theme)}`] : []), ...(reason ? [`Reason: ${theme.fg("toolOutput", reason)}`] : [])].join("\n");
 }
 
-function catalogText(value: string): string { return value.replace(/\s+/g, " ").trim(); }
+function catalogText(value: string): string { return sanitizeDisplayText(value.replace(/\s+/g, " ").trim()); }
 
 type CatalogToolResult = { details?: unknown; content?: readonly { type: string; text?: string }[] };
 
@@ -427,12 +432,19 @@ export function catalogResultValue(result: CatalogToolResult): unknown {
   try { return JSON.parse(text) as unknown; } catch { return text; }
 }
 
+function isCatalogIndexFunction(value: unknown): value is WorkflowCatalogIndexFunction {
+  return object(value) && typeof value.name === "string" && typeof value.description === "string";
+}
+
 function isCatalogIndex(value: unknown): value is WorkflowCatalogIndex {
-  return object(value) && Array.isArray(value.functions);
+  if (!object(value) || !Array.isArray(value.functions) || !value.functions.every(isCatalogIndexFunction)) return false;
+  // Mirror formatCatalogIndex: an enumerable modelAliases record replaces modelAliasEntries entirely.
+  if (Object.prototype.propertyIsEnumerable.call(value, "modelAliases")) return value.modelAliases === undefined || value.modelAliases === null || object(value.modelAliases);
+  return value.modelAliasEntries === undefined || value.modelAliasEntries === null || (Array.isArray(value.modelAliasEntries) && value.modelAliasEntries.every(isWorkflowCatalogModelAlias));
 }
 
 function isCatalogFunction(value: unknown): value is WorkflowCatalogFunction {
-  return object(value) && typeof value.name === "string" && typeof value.description === "string" && object(value.input) && object(value.output);
+  return object(value) && typeof value.name === "string" && typeof value.version === "string" && typeof value.headline === "string" && typeof value.description === "string" && object(value.input) && object(value.output);
 }
 
 function isWorkflowCatalogModelAlias(value: unknown): value is import("./types.js").WorkflowCatalogModelAlias {
@@ -449,13 +461,13 @@ function catalogSectionTitle(label: string, count: number, theme: Theme): string
 
 function catalogIndexEntries(entries: readonly { name: string; description: string }[], theme: Theme): string[] {
   const width = Math.max(0, ...entries.map((entry) => entry.name.length));
-  return entries.map((entry) => `  ${theme.fg("accent", entry.name.padEnd(width))}  ${theme.fg("toolOutput", catalogText(entry.description))}`);
+  return entries.map((entry) => `  ${theme.fg("accent", sanitizeDisplayText(entry.name).padEnd(width))}  ${theme.fg("toolOutput", catalogText(entry.description))}`);
 }
 
 function formatCatalogIndex(catalog: WorkflowCatalogIndex, theme: Theme): string {
   const aliases = Object.prototype.propertyIsEnumerable.call(catalog, "modelAliases") ? Object.keys(catalog.modelAliases ?? {}).sort().map((name) => ({ name, kind: "static" as const, provenance: "settings" })) : catalog.modelAliasEntries ?? Object.keys(catalog.modelAliases ?? {}).sort().map((name) => ({ name, kind: "static" as const, provenance: "settings" }));
   const aliasWidth = Math.max(0, ...aliases.map(({ name }) => name.length));
-  const aliasLines = aliases.map(({ name, kind, provenance }) => `  ${theme.fg("accent", name.padEnd(aliasWidth))}  ${theme.fg("toolOutput", `${kind} · ${provenance}`)}`);
+  const aliasLines = aliases.map(({ name, kind, provenance }) => `  ${theme.fg("accent", sanitizeDisplayText(name).padEnd(aliasWidth))}  ${theme.fg("toolOutput", sanitizeDisplayText(`${kind} · ${provenance}`))}`);
   return [
     catalogSectionTitle("Functions", catalog.functions.length, theme),
     ...catalogIndexEntries(catalog.functions, theme),
@@ -467,14 +479,14 @@ function formatCatalogIndex(catalog: WorkflowCatalogIndex, theme: Theme): string
 
 function catalogSchemaLines(schema: unknown, theme: Theme): string[] {
   const json = JSON.stringify(schema, null, 2);
-  return json.split("\n").map((line) => `  ${theme.fg("toolOutput", line)}`);
+  return json.split("\n").map((line) => `  ${theme.fg("toolOutput", sanitizeDisplayText(line))}`);
 }
 
 function formatCatalogDetail(value: WorkflowCatalogFunction | import("./types.js").WorkflowCatalogModelAlias, expanded: boolean, theme: Theme): string {
-  if ("kind" in value) return [theme.fg("accent", theme.bold("Model alias")), `  ${theme.fg("accent", value.name)}  ${theme.fg("toolOutput", `${value.kind} · ${value.provenance}`)}`].join("\n");
+  if ("kind" in value) return [theme.fg("accent", theme.bold("Model alias")), `  ${theme.fg("accent", sanitizeDisplayText(value.name))}  ${theme.fg("toolOutput", sanitizeDisplayText(`${value.kind} · ${value.provenance}`))}`].join("\n");
   const kind = "Function";
-  if (!expanded) return [theme.fg("accent", theme.bold(kind)), `  ${theme.fg("accent", value.name)}  ${theme.fg("toolOutput", catalogText(value.description))}`, `  ${theme.fg("muted", "version")}: ${theme.fg("toolOutput", value.version)}  ${theme.fg("muted", "headline")}: ${theme.fg("toolOutput", catalogText(value.headline))}`].join("\n");
-  const lines = [theme.fg("accent", theme.bold(`${kind}: ${value.name}`)), `${theme.fg("muted", "description")}: ${theme.fg("toolOutput", value.description)}`, "", theme.fg("accent", theme.bold("Extension")), `  ${theme.fg("muted", "version")}: ${theme.fg("toolOutput", value.version)}`, `  ${theme.fg("muted", "headline")}: ${theme.fg("toolOutput", catalogText(value.headline))}`, "", theme.fg("accent", theme.bold("Schema")), theme.fg("muted", "Input schema"), ...catalogSchemaLines(value.input, theme), "", theme.fg("muted", "Output schema"), ...catalogSchemaLines(value.output, theme)];
+  if (!expanded) return [theme.fg("accent", theme.bold(kind)), `  ${theme.fg("accent", sanitizeDisplayText(value.name))}  ${theme.fg("toolOutput", catalogText(value.description))}`, `  ${theme.fg("muted", "version")}: ${theme.fg("toolOutput", sanitizeDisplayText(value.version))}  ${theme.fg("muted", "headline")}: ${theme.fg("toolOutput", catalogText(value.headline))}`].join("\n");
+  const lines = [theme.fg("accent", theme.bold(`${kind}: ${sanitizeDisplayText(value.name)}`)), `${theme.fg("muted", "description")}: ${theme.fg("toolOutput", value.description.split("\n").map((line) => sanitizeDisplayText(line)).join("\n"))}`, "", theme.fg("accent", theme.bold("Extension")), `  ${theme.fg("muted", "version")}: ${theme.fg("toolOutput", sanitizeDisplayText(value.version))}`, `  ${theme.fg("muted", "headline")}: ${theme.fg("toolOutput", catalogText(value.headline))}`, "", theme.fg("accent", theme.bold("Schema")), theme.fg("muted", "Input schema"), ...catalogSchemaLines(value.input, theme), "", theme.fg("muted", "Output schema"), ...catalogSchemaLines(value.output, theme)];
   return lines.join("\n");
 }
 
@@ -482,7 +494,7 @@ export function formatWorkflowCatalog(value: unknown, expanded: boolean, theme: 
   if (isCatalogIndex(value)) return formatCatalogIndex(value, theme);
   if (isCatalogFunction(value)) return formatCatalogDetail(value, expanded, theme);
   if (isWorkflowCatalogModelAlias(value)) return formatCatalogDetail(value, expanded, theme);
-  if (isCatalogError(value)) return theme.fg("error", value.error.message);
+  if (isCatalogError(value)) return theme.fg("error", sanitizeDisplayText(value.error.message));
   return theme.fg("error", "The workflow catalog returned an invalid result.");
 }
 
@@ -575,10 +587,10 @@ export function formatBudgetStatus(run: Pick<PersistedRun, "budget" | "budgetVer
     const limit = limits.hard ?? limits.soft;
     const percent = limit === undefined ? "" : ` ${limit === 0 ? "100.0" : ((usage[dimension] / limit) * 100).toFixed(1)}%`;
     const state = (run.budgetEvents ?? []).filter((event) => event.dimensions.includes(dimension)).at(-1)?.type;
-    lines.push(`  ${dimension}: ${String(usage[dimension])}${limits.soft !== undefined ? ` soft=${String(limits.soft)}` : ""}${limits.hard !== undefined ? ` hard=${String(limits.hard)}` : ""}${percent}${state ? ` state=${state}` : ""}`);
+    lines.push(`  ${dimension}: ${String(usage[dimension])}${limits.soft !== undefined ? ` soft=${String(limits.soft)}` : ""}${limits.hard !== undefined ? ` hard=${String(limits.hard)}` : ""}${percent}${state ? ` state=${sanitizeDisplayText(state)}` : ""}`);
   }
   const events = run.budgetEvents ?? [];
-  if (events.length) lines.push(`  events: ${events.map((event) => `${event.type}@v${String(event.budgetVersion)}`).join(", ")}`);
+  if (events.length) lines.push(`  events: ${events.map((event) => `${sanitizeDisplayText(event.type)}@v${String(event.budgetVersion)}`).join(", ")}`);
   return lines;
 }
 
@@ -612,18 +624,18 @@ export function navigatorRunLabels(entries: readonly { store: RunStore; loaded: 
   return entries.map(({ store, loaded: { run } }) => {
     const done = run.agents.filter((a) => SETTLED_AGENT_STATES.has(a.state)).length;
     const glyph = runStateGlyph(run.state, "⠦");
-    const suffix = (nameCount.get(run.workflowName) ?? 0) > 1 ? ` ${store.runId.slice(0, 8)}` : "";
+    const suffix = (nameCount.get(run.workflowName) ?? 0) > 1 ? ` ${sanitizeDisplayText(store.runId.slice(0, 8))}` : "";
     const cost = run.agents.reduce((sum, a) => sum + (a.accounting?.cost ?? 0), 0);
     const costStr = formatCost(cost);
     const runtime = run.usage ? ` runtime=${formatWorkflowRuntime(run.usage.durationMs)}` : "";
-    return `${glyph} ${run.workflowName}${suffix}  ${run.state}  ${run.phase ?? ""}  ${String(done)}/${String(run.agents.length)} agents${costStr ? ` ${costStr}` : ""}${runtime}`;
+    return `${glyph} ${sanitizeDisplayText(run.workflowName)}${suffix}  ${sanitizeDisplayText(run.state)}  ${sanitizeDisplayText(run.phase ?? "")}  ${String(done)}/${String(run.agents.length)} agents${costStr ? ` ${costStr}` : ""}${runtime}`;
   });
 }
 
 export function agentBreadcrumbParts(agent: AgentRecord, byId: Map<string, AgentRecord>, includeStructuralPath = false): string[] {
-  const leaf = agent.label ?? agent.name;
-  const parts: string[] = includeStructuralPath && agent.structuralPath?.length ? [agent.structuralPath.join(" > ")] : [];
-  if (agent.parentBreadcrumb) parts.push(agent.parentBreadcrumb);
+  const leaf = sanitizeDisplayText(agent.label ?? agent.name);
+  const parts: string[] = includeStructuralPath && agent.structuralPath?.length ? [sanitizeDisplayText(agent.structuralPath.join(" > "))] : [];
+  if (agent.parentBreadcrumb) parts.push(sanitizeDisplayText(agent.parentBreadcrumb));
   const ancestors: string[] = [];
   const seen = new Set<string>([agent.id]);
   for (let parentId = agent.parentId; parentId; parentId = byId.get(parentId)?.parentId) {
@@ -631,7 +643,7 @@ export function agentBreadcrumbParts(agent: AgentRecord, byId: Map<string, Agent
     seen.add(parentId);
     const parent = byId.get(parentId);
     if (!parent) break;
-    ancestors.push(parent.label ?? parent.name);
+    ancestors.push(sanitizeDisplayText(parent.label ?? parent.name));
   }
   parts.push(...ancestors.reverse(), leaf);
   return parts;
@@ -684,7 +696,7 @@ function formatWorkflowAgentDetail(agent: AgentRecord, now: number): string {
   const durationMs = elapsedDurationMs(agent, now);
   const accounting = agent.accounting;
   return [
-    `${agent.model.model}${agent.model.thinking ? `:${agent.model.thinking}` : ""}`,
+    sanitizeDisplayText(`${agent.model.model}${agent.model.thinking ? `:${agent.model.thinking}` : ""}`),
     accounting ? formatTokens(accounting.input + accounting.output) : "",
     accounting ? formatCost(accounting.cost) : "",
     durationMs === undefined ? "" : formatWorkflowRuntime(durationMs),
@@ -715,22 +727,22 @@ export interface AgentDetailPresentation {
   readonly error?: { readonly code: string; readonly message: string };
 }
 export function formatAgentError(error: NonNullable<AgentDetailPresentation["error"]>, styles: WorkflowProgressStyles = PLAIN_WORKFLOW_PROGRESS_STYLES): string {
-  return styles.error(`Error: ${error.code}: ${error.message}`);
+  return styles.error(`Error: ${sanitizeDisplayText(error.code)}: ${sanitizeDisplayText(error.message)}`);
 }
 
 export function formatAgentDetail(agent: Readonly<AgentDetailPresentation>, styles: WorkflowProgressStyles = PLAIN_WORKFLOW_PROGRESS_STYLES, now = Date.now(), options: Readonly<{ includeError?: boolean; interrupted?: boolean }> = {}): string[] {
   const duration = elapsedDurationMs(agent, agent.finishedAt ?? now);
   const stalled = stalledDuration(agent, now);
   const state = phaseStyleForState(agent.state, styles);
-  const model = agent.model === undefined ? undefined : `${agent.model.provider}/${agent.model.model}${agent.model.thinking ? `:${agent.model.thinking}` : ""}`;
+  const model = agent.model === undefined ? undefined : sanitizeDisplayText(`${agent.model.provider}/${agent.model.model}${agent.model.thinking ? `:${agent.model.thinking}` : ""}`);
   const tools = agent.tools?.join(", ") || "(none)";
   const lines = [
-    ...(agent.activity ? [`Activity: ${agentActivityLabel(agent) || agent.activity.kind}`] : []),
+    ...(agent.activity ? [`Activity: ${agentActivityLabel(agent) || sanitizeDisplayText(agent.activity.kind)}`] : []),
     ...(stalled === undefined ? [] : [styles.warning(`stalled? ${formatStalledDuration(stalled)}`)]),
-    `State: ${options.interrupted ? `${phaseStyleForState("interrupted", styles)("interrupted")} (recorded ${state(agent.state)})` : state(agent.state)}`,
-    ...(agent.structuralPath?.length ? [`Structural path: ${agent.structuralPath.join(" > ")}`] : []),
+    `State: ${options.interrupted ? `${phaseStyleForState("interrupted", styles)("interrupted")} (recorded ${state(sanitizeDisplayText(agent.state))})` : state(sanitizeDisplayText(agent.state))}`,
+    ...(agent.structuralPath?.length ? [`Structural path: ${sanitizeDisplayText(agent.structuralPath.join(" > "))}`] : []),
     ...(model === undefined ? [] : [`Model: ${model}`]),
-    `Tools: ${tools}`,
+    `Tools: ${sanitizeDisplayText(tools)}`,
     ...(agent.attempts !== undefined && Number.isFinite(agent.attempts) && agent.attempts > 1 ? [`Attempts: ${String(agent.attempts)}`] : []),
     ...(duration === undefined ? [] : [`Duration: ${formatWorkflowRuntime(duration)}`]),
     ...(agent.accounting ? formatAgentAccounting(agent.accounting) : []),
@@ -780,82 +792,81 @@ function formatAgentAccounting(accounting: AgentAccounting): string[] {
   return [`Tokens: ∑${formatAccountingValue(total)} ↑${formatAccountingValue(accounting.input)} ↓${formatAccountingValue(accounting.output)} ⇢${formatAccountingValue(accounting.cacheRead)} ⇠${formatAccountingValue(accounting.cacheWrite)}`, `Cost: ${formatCost(accounting.cost) || "$0.00"}`];
 }
 
-export function formatNavigatorDashboard(run: PersistedRun, checkpoints: readonly AwaitingCheckpoint[], worktrees: readonly WorktreeReference[], now = Date.now()): string {
-  void worktrees;
+export function formatNavigatorDashboard(run: PersistedRun, checkpoints: readonly AwaitingCheckpoint[], _worktrees: readonly WorktreeReference[], now = Date.now()): string {
   const done = run.agents.filter((a) => SETTLED_AGENT_STATES.has(a.state)).length;
   const totalAccounting = sumAccounting(run.agents.flatMap((a) => a.accounting ? [a.accounting] : []));
   const hasAccounting = run.agents.some((a) => a.accounting);
   const glyph = runStateGlyph(run.state, "⠦");
-  const header = `${glyph} ${run.workflowName}`;
+  const header = `${glyph} ${sanitizeDisplayText(run.workflowName)}`;
   const runtime = run.usage ? `runtime=${formatWorkflowRuntime(run.usage.durationMs)}` : "";
-  const meta = [run.state, run.phase ? `phase: ${run.phase}` : "", `${String(done)}/${String(run.agents.length)} agents`, runtime, hasAccounting ? formatAccounting(totalAccounting) : "", formatCost(totalAccounting.cost)].filter(Boolean).join(" · ");
+  const meta = [sanitizeDisplayText(run.state), run.phase ? `phase: ${sanitizeDisplayText(run.phase)}` : "", `${String(done)}/${String(run.agents.length)} agents`, runtime, hasAccounting ? formatAccounting(totalAccounting) : "", formatCost(totalAccounting.cost)].filter(Boolean).join(" · ");
   const lines = [header, meta, ...formatCompactBudgetStatus(run)];
   const shellActivity = formatShellActivity(run.activeShells, run.activeShellStartedAt, "⠦", PLAIN_WORKFLOW_PROGRESS_STYLES, now);
   if (shellActivity) lines.push(`  ${shellActivity}`);
   const toolActivity = formatToolActivity(run, "⠦", PLAIN_WORKFLOW_PROGRESS_STYLES, now);
   if (toolActivity) lines.push(`  ${toolActivity}`);
-  if (run.error) lines.push(`Error: ${run.error.code}: ${run.error.message}`);
-  if (run.events?.length) lines.push(...run.events.filter((event) => event.type === "warning").map((event) => `Warning: ${event.message}`));
+  if (run.error) lines.push(`Error: ${sanitizeDisplayText(run.error.code)}: ${sanitizeDisplayText(run.error.message)}`);
+  if (run.events?.length) lines.push(...run.events.filter((event) => event.type === "warning").map((event) => `Warning: ${sanitizeDisplayText(event.message)}`));
   lines.push("");
   const byId = new Map(run.agents.map((a) => [a.id, a]));
   const render = ({ agent, depth }: { agent: AgentRecord; index: number; depth: number }, grouped: boolean) => {
     const icon = agentStateGlyph(agent.state, "⠦");
-    const breadcrumb = grouped ? agent.label ?? agent.name : agentBreadcrumb(agent, byId);
+    const breadcrumb = grouped ? sanitizeDisplayText(agent.label ?? agent.name) : agentBreadcrumb(agent, byId);
     const tokens = agent.accounting ? formatAccounting(agent.accounting) : "";
     const indent = "  ".repeat((grouped ? 2 : 1) + depth);
-    const result = [`${indent}${icon} ${breadcrumb} · ${agent.state}${tokens ? ` · ${tokens}` : ""}`];
+    const result = [`${indent}${icon} ${breadcrumb} · ${sanitizeDisplayText(agent.state)}${tokens ? ` · ${tokens}` : ""}`];
     if (agent.state === "failed" && agent.attemptDetails?.length) {
       const last = agent.attemptDetails[agent.attemptDetails.length - 1];
-      if (last?.error) result.push(`${indent}  error: ${last.error.code}: ${last.error.message}`);
+      if (last?.error) result.push(`${indent}  error: ${sanitizeDisplayText(last.error.code)}: ${sanitizeDisplayText(last.error.message)}`);
     }
     const activity = !SETTLED_AGENT_STATES.has(agent.state) ? formatAgentActivity(agent, "⠦", PLAIN_WORKFLOW_PROGRESS_STYLES, now) : "";
     if (activity) result.push(`${indent}  ${activity}`);
     return result.join("\n");
   };
   lines.push(...renderGroupedAgents(run.agents, render));
-  if (checkpoints.length) { lines.push(""); for (const cp of checkpoints) lines.push(`● checkpoint ${cp.name}: ${cp.prompt}`); }
+  if (checkpoints.length) { lines.push(""); for (const cp of checkpoints) lines.push(`● checkpoint ${sanitizeDisplayText(cp.name)}: ${cp.prompt.split("\n").map((line) => sanitizeDisplayText(line)).join("\n")}`); }
   return lines.join("\n");
 }
 
 export function formatNavigatorRun(loaded: { run: PersistedRun; snapshot: Readonly<LaunchSnapshot> }, checkpoints: readonly AwaitingCheckpoint[], worktrees: readonly WorktreeReference[], now = Date.now()): string {
   const { run, snapshot } = loaded;
   const lines = [
-    `Workflow: ${run.workflowName}`,
-    `Run: ${run.id}`,
-    `Status: ${run.state}`,
-    `Phase: ${run.phase ?? "(none)"}`,
-    `Launch cwd: ${run.cwd}`,
+    `Workflow: ${sanitizeDisplayText(run.workflowName)}`,
+    `Run: ${sanitizeDisplayText(run.id)}`,
+    `Status: ${sanitizeDisplayText(run.state)}`,
+    `Phase: ${sanitizeDisplayText(run.phase ?? "(none)")}`,
+    `Launch cwd: ${sanitizeDisplayText(run.cwd)}`,
     ...formatCompactBudgetStatus(run),
-    `Launch models: ${snapshot.models.join(", ") || "(none)"}`,
+    `Launch models: ${sanitizeDisplayText(snapshot.models.join(", ")) || "(none)"}`,
     `Settings: concurrency=${String(snapshot.settings.concurrency)}`,
   ];
   const shellActivity = formatShellActivity(run.activeShells, run.activeShellStartedAt, "⠦", PLAIN_WORKFLOW_PROGRESS_STYLES, now);
   if (shellActivity) lines.push(`  ${shellActivity}`);
   const toolActivity = formatToolActivity(run, "⠦", PLAIN_WORKFLOW_PROGRESS_STYLES, now);
   if (toolActivity) lines.push(`  ${toolActivity}`);
-  if (run.error) lines.push(`Run error: ${run.error.code}: ${run.error.message}`);
-  if (run.events?.length) lines.push(...run.events.filter((event) => event.type === "warning").map((event) => `Warning: ${event.message}`));
+  if (run.error) lines.push(`Run error: ${sanitizeDisplayText(run.error.code)}: ${sanitizeDisplayText(run.error.message)}`);
+  if (run.events?.length) lines.push(...run.events.filter((event) => event.type === "warning").map((event) => `Warning: ${sanitizeDisplayText(event.message)}`));
   const aliases = snapshot.modelAliases ?? snapshot.settings.modelAliases;
-  if (aliases && Object.keys(aliases).length) lines.push(`Model aliases: ${Object.entries(aliases).map(([name, target]) => `${name}=${target}`).join(", ")}`);
-  if (snapshot.settingsSources) lines.push(`Settings sources: concurrency=${snapshot.settingsSources.concurrency}, modelAliases=${snapshot.settingsSources.modelAliases}, skills=${snapshot.settingsSources.skills ?? "(none)"}, extensions=${snapshot.settingsSources.extensions ?? "(none)"}, tools=${snapshot.settingsSources.tools ?? "(none)"}`);
+  if (aliases && Object.keys(aliases).length) lines.push(`Model aliases: ${Object.entries(aliases).map(([name, target]) => sanitizeDisplayText(`${name}=${target}`)).join(", ")}`);
+  if (snapshot.settingsSources) lines.push(sanitizeDisplayText(`Settings sources: concurrency=${snapshot.settingsSources.concurrency}, modelAliases=${snapshot.settingsSources.modelAliases}, skills=${snapshot.settingsSources.skills ?? "(none)"}, extensions=${snapshot.settingsSources.extensions ?? "(none)"}, tools=${snapshot.settingsSources.tools ?? "(none)"}`));
   lines.push("Agents / ownership:");
   if (!run.agents.length) lines.push("  (none)");
   const byId = new Map(run.agents.map((agent) => [agent.id, agent]));
   lines.push(...renderGroupedAgents(run.agents, ({ agent, index, depth }, grouped) => {
-    const model = `${agent.model.provider}/${agent.model.model}${agent.model.thinking ? `:${agent.model.thinking}` : ""}`;
-    const tools = ` tools=${agent.tools.join(",") || "(none)"}`;
+    const model = sanitizeDisplayText(`${agent.model.provider}/${agent.model.model}${agent.model.thinking ? `:${agent.model.thinking}` : ""}`);
+    const tools = ` tools=${sanitizeDisplayText(agent.tools.join(",")) || "(none)"}`;
     const accounting = agent.accounting ? ` input=${String(agent.accounting.input)} output=${String(agent.accounting.output)} cache-read=${String(agent.accounting.cacheRead)} cache-write=${String(agent.accounting.cacheWrite)} cost=${formatCost(agent.accounting.cost) || "$0.00"}` : "";
     const indent = "  ".repeat((grouped ? 2 : 1) + depth);
-    const result = [`${indent}#${String(index + 1)} ${grouped ? agent.label ?? agent.name : agentBreadcrumb(agent, byId)} state=${agent.state} model=${model}${agent.requestedModel ? ` requested=${agent.requestedModel}` : ""}${tools} attempts=${String(agent.attempts)} retries=${String(Math.max(0, agent.attempts - 1))}${accounting}`];
-    for (const attempt of agent.attemptDetails ?? []) result.push(`${indent}  attempt ${String(attempt.attempt)}${attempt.error ? ` error=${attempt.error.code}: ${attempt.error.message}` : ""}`);
-    for (const call of agent.toolCalls ?? []) result.push(`${indent}  tool ${call.name} state=${call.state}`);
+    const result = [`${indent}#${String(index + 1)} ${grouped ? sanitizeDisplayText(agent.label ?? agent.name) : agentBreadcrumb(agent, byId)} state=${sanitizeDisplayText(agent.state)} model=${model}${agent.requestedModel ? ` requested=${sanitizeDisplayText(agent.requestedModel)}` : ""}${tools} attempts=${String(agent.attempts)} retries=${String(Math.max(0, agent.attempts - 1))}${accounting}`];
+    for (const attempt of agent.attemptDetails ?? []) result.push(`${indent}  attempt ${String(attempt.attempt)}${attempt.error ? ` error=${sanitizeDisplayText(attempt.error.code)}: ${sanitizeDisplayText(attempt.error.message)}` : ""}`);
+    for (const call of agent.toolCalls ?? []) result.push(`${indent}  tool ${sanitizeDisplayText(call.name)} state=${sanitizeDisplayText(call.state)}`);
     const activity = !SETTLED_AGENT_STATES.has(agent.state) ? formatAgentActivity(agent, "⠦", PLAIN_WORKFLOW_PROGRESS_STYLES, now) : "";
     if (activity) result.push(`${indent}  ${activity}`);
     return result.join("\n");
   }));
   lines.push("Checkpoints:");
   if (!checkpoints.length) lines.push("  (none)");
-  for (const checkpoint of checkpoints) lines.push(`  ${checkpoint.name}: ${checkpoint.prompt} context=${JSON.stringify(checkpoint.context)}`);
+  for (const checkpoint of checkpoints) lines.push(`  ${sanitizeDisplayText(checkpoint.name)}: ${checkpoint.prompt.split("\n").map((line) => sanitizeDisplayText(line)).join("\n")} context=${sanitizeDisplayText(JSON.stringify(checkpoint.context))}`);
   lines.push(`Worktrees: ${String(worktrees.length)}`);
   lines.push(`Agent sessions: ${String(run.agentSessions.length)}`);
   return lines.join("\n");
@@ -867,7 +878,7 @@ export function formatWorkflowTreeLine(node: WorkflowTreeLineNode, selected: boo
   const state = progressStyleForState(node.state, styles);
   const glyph = node.kind === "agent" && node.agent ? agentStateGlyph(node.agent.state, "⠦") : runStateGlyph(node.state, "⠦");
   const icon = node.children.length ? expanded ? "▾" : "▸" : node.kind === "agent" ? "•" : node.kind === "shell" ? "◇" : " ";
-  return `${selected ? "→" : " "} ${"  ".repeat(node.depth)}${icon} ${node.label} · ${node.quiet ? styles.muted("·") : state(glyph)}`;
+  return `${selected ? "→" : " "} ${"  ".repeat(node.depth)}${icon} ${sanitizeDisplayText(node.label)} · ${node.quiet ? styles.muted("·") : state(glyph)}`;
 }
 /** The agents of `node` and of every node below it. */
 function workflowTreeNodeAgents(tree: WorkflowPhaseTree, node: WorkflowPhaseTreeNode): AgentRecord[] {
@@ -888,7 +899,7 @@ export function formatWorkflowNodeDetails(run: Pick<PersistedRun, "workflowName"
     const elapsed = spans.length ? formatWorkflowRuntime(Math.max(...spans.map(([, end]) => end)) - Math.min(...spans.map(([start]) => start))) : "";
     return [...formatAgentAccounting(sumAccounting(agents.map((agent) => agent.accounting ?? zeroAccounting()))), ...(elapsed ? [`Elapsed: ${elapsed}`] : [])];
   };
-  const nodeStatus = phaseStyleForState(node.state, styles)(node.state);
+  const nodeStatus = phaseStyleForState(node.state, styles)(sanitizeDisplayText(node.state));
   const agents = workflowTreeNodeAgents(tree, node);
   /** The counts line; with `leftovers`, the agents a crash left active leave every count and show as interrupted=N (only when N > 0). */
   const countsLine = (recorded: ReturnType<typeof phaseAgentCounts>): string => {
@@ -897,18 +908,18 @@ export function formatWorkflowNodeDetails(run: Pick<PersistedRun, "workflowName"
     return `agents completed=${String(counts.completed)} running=${String(counts.running)} failed=${String(counts.failed)} cancelled=${String(counts.cancelled)} pending=${String(counts.pending)}${interrupted > 0 ? ` interrupted=${String(interrupted)}` : ""}`;
   };
   if (node.kind === "workflow") {
-    return [styles.bold(`Selected workflow: ${run.workflowName}`), `Run ID: ${run.id}`, `Status: ${nodeStatus}`, countsLine(phaseAgentCounts(agents)), `Agents: ${String(agents.length)}`, ...(hints ? [styles.muted("enter run actions")] : [])];
+    return [styles.bold(`Selected workflow: ${sanitizeDisplayText(run.workflowName)}`), `Run ID: ${sanitizeDisplayText(run.id)}`, `Status: ${nodeStatus}`, countsLine(phaseAgentCounts(agents)), `Agents: ${String(agents.length)}`, ...(hints ? [styles.muted("enter run actions")] : [])];
   }
   if (node.kind === "phase") {
     const selected = node.phase;
     const counts = selected?.counts ?? phaseAgentCounts(agents);
     const hint = node.children.length ? "enter expand/collapse" : "enter phase details";
-    return [styles.bold(`Selected phase: ${node.label}`), `Status: ${nodeStatus}`, countsLine(counts), `Agents: ${String(agents.length)}`, ...usageLines(agents), ...(hints ? [styles.muted(hint)] : [])];
+    return [styles.bold(`Selected phase: ${sanitizeDisplayText(node.label)}`), `Status: ${nodeStatus}`, countsLine(counts), `Agents: ${String(agents.length)}`, ...usageLines(agents), ...(hints ? [styles.muted(hint)] : [])];
   }
   if (node.kind === "operation") {
     const states = phaseAgentCounts(agents);
     const hint = node.children.length ? "enter expand/collapse" : "enter phase details";
-    return [styles.bold(`Selected operation: ${node.operationPath.join(" > ")}`), `Phase: ${node.phase?.name ?? node.phaseId}`, `Status: ${nodeStatus}`, countsLine(states), `Agents: ${String(agents.length)}`, ...usageLines(agents), ...(hints ? [styles.muted(hint)] : [])];
+    return [styles.bold(`Selected operation: ${sanitizeDisplayText(node.operationPath.join(" > "))}`), `Phase: ${sanitizeDisplayText(node.phase?.name ?? node.phaseId)}`, `Status: ${nodeStatus}`, countsLine(states), `Agents: ${String(agents.length)}`, ...usageLines(agents), ...(hints ? [styles.muted(hint)] : [])];
   }
   if (node.kind === "shell") {
     return [styles.bold("Selected shell"), formatShellActivity(node.shellActivity?.active, node.shellActivity?.startedAt, "⠦", styles, now) ?? "shell [running]"];
@@ -938,11 +949,11 @@ export function formatWorkflowPhaseDashboard(run: PersistedRun, snapshot: Readon
     return formatWorkflowNodeDetails(run, tree, node, styles, now, !selection.actions);
   };
   const statusSummary = WORKFLOW_PHASE_STATES.filter((state) => (model.counts[state] ?? 0) > 0).map((state) => `${String(model.counts[state])} ${state}`).join(" · ") || "0 phases";
-  const lines: string[] = [styles.bold(styles.accent(`Workflow: ${run.workflowName}`))];
-  if (run.error) lines.push(styles.error(`ERROR ${run.error.code}: ${run.error.message}`));
+  const lines: string[] = [styles.bold(styles.accent(`Workflow: ${sanitizeDisplayText(run.workflowName)}`))];
+  if (run.error) lines.push(styles.error(`ERROR ${sanitizeDisplayText(run.error.code)}: ${sanitizeDisplayText(run.error.message)}`));
   const runtime = run.usage ? ` runtime=${formatWorkflowRuntime(run.usage.durationMs)}` : "";
-  lines.push(`phase: ${run.phase ?? selectedPhase?.name ?? currentPhase?.name ?? "none"}`, `Run state: ${run.state}${runtime}`, `Phases: ${statusSummary}`);
-  for (const event of run.events?.filter((event) => event.type === "warning") ?? []) lines.push(styles.warning(`Warning: ${event.message}`));
+  lines.push(`phase: ${sanitizeDisplayText(run.phase ?? selectedPhase?.name ?? currentPhase?.name ?? "none")}`, `Run state: ${sanitizeDisplayText(run.state)}${runtime}`, `Phases: ${statusSummary}`);
+  for (const event of run.events?.filter((event) => event.type === "warning") ?? []) lines.push(styles.warning(`Warning: ${sanitizeDisplayText(event.message)}`));
   lines.push(...formatCompactBudgetStatus(run));
   const scopedShells = (run.activeShellsByPhase?.length ?? 0) > 0;
   const shellActivity = scopedShells ? undefined : formatShellActivity(run.activeShells, run.activeShellStartedAt, "⠦", styles, now);
@@ -952,7 +963,7 @@ export function formatWorkflowPhaseDashboard(run: PersistedRun, snapshot: Readon
   const actionRows = (): string[] => {
     const actions = selection.actions;
     if (!actions) return [];
-    return ["", styles.bold(actions.title), ...actions.options.map((option, index) => `${index === actions.index ? "→ " : "  "}${index === actions.index ? styles.accent(option) : option}`)];
+    return ["", styles.bold(sanitizeDisplayText(actions.title)), ...actions.options.map((option, index) => `${index === actions.index ? "→ " : "  "}${index === actions.index ? styles.accent(sanitizeDisplayText(option)) : sanitizeDisplayText(option)}`)];
   };
   const treeRows = [styles.bold("Tree"), ...(visibleNodes.length ? visibleNodes.map(treeLine) : [styles.muted("(empty)")])];
   const detailOffset = Math.max(0, (selection.scrollTop ?? 0) - lines.flatMap(wrap).length);
@@ -985,6 +996,8 @@ export function formatNavigatorColumns(sidebar: readonly string[], detail: reado
   return layout.treeOnly ? left : [...left, ...detail.flatMap((line) => wrapNavigatorLine(line, safeWidth))];
 }
 export function formatCheckpointReview(checkpoint: AwaitingCheckpoint): string {
-  const context = JSON.stringify(checkpoint.context, null, 2);
-  return [`Name: ${checkpoint.name}`, "Prompt:", checkpoint.prompt, context === "null" ? "Context: null" : "Context:", ...(context === "null" ? [] : [context])].join("\n");
+  const rawContext = JSON.stringify(checkpoint.context, null, 2);
+  const context = rawContext.split("\n").map((line) => sanitizeDisplayText(line)).join("\n");
+  const prompt = checkpoint.prompt.split("\n").map((line) => sanitizeDisplayText(line)).join("\n");
+  return [`Name: ${sanitizeDisplayText(checkpoint.name)}`, "Prompt:", prompt, context === "null" ? "Context: null" : "Context:", ...(context === "null" ? [] : [context])].join("\n");
 }

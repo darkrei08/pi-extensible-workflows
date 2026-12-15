@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -916,6 +916,56 @@ void test("disposes a Herdr wrapper while a subsequent pane is still launching",
     finally { await new Promise((resolve) => { if (!server) resolve(); else server.close(() => resolve()); }); await rm(root, { recursive: true, force: true }); }
   }
 });
+void test("disposes while a subsequent pane launch never settles", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-extension-stalled-launch-disposal-"));
+  const agentDir = join(root, "agent");
+  const cwd = join(root, "project");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(join(agentDir, "pi-extensible-workflows"), { recursive: true });
+  writeFileSync(join(agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ extensionSettings: { herdr: { enableFullyInspectableMode: true } } }));
+  let fixture;
+  let session;
+  let pending;
+  let releaseLaunch;
+  try {
+    fixture = await createFixtureModel(agentDir);
+    const shutdownReasons = [];
+    const extensionFactory = (pi) => { pi.on("session_shutdown", (event) => { shutdownReasons.push(event.reason); }); };
+    let paneRuns = 0;
+    let firstProcessReports = 0;
+    let launchReleased = false;
+    const launchGate = new Promise((resolve) => { releaseLaunch = resolve; });
+    const runner = async (args) => {
+      if (args[0] === "workspace" && args[1] === "create") return JSON.stringify({ result: { workspace: { workspace_id: "workspace" }, tab: { tab_id: "root-tab" }, root_pane: { pane_id: "root-pane" } } });
+      if (args[0] === "tab" && args[1] === "create") { const number = paneRuns + 1; return JSON.stringify({ result: { tab: { tab_id: `tab-${number}` }, root_pane: { pane_id: `pane-${number}` } } }); }
+      if (args[0] === "pane" && args[1] === "run") { paneRuns += 1; if (paneRuns === 2) { await launchGate; launchReleased = true; } return ""; }
+      if (args[0] === "pane" && args[1] === "process-info") {
+        if (args[3] === "pane-1") return firstProcessReports++ === 0 ? JSON.stringify({ result: { process_info: { foreground_processes: [{ name: "node", argv: [process.execPath, piRuntime.entrypoint] }] } } }) : JSON.stringify({ result: { process_info: { foreground_processes: [] } } });
+        return JSON.stringify({ result: { process_info: { foreground_processes: [] } } });
+      }
+      return "";
+    };
+    const extension = createHerdrExtension({ agentDir, env: { HERDR_ENV: "1", HERDR_SOCKET_PATH: SOCKET_PATH, HERDR_PANE_ID: "parent" }, runner });
+    const agent = { transport: localAgentTransport };
+    const context = { identity: { structuralPath: ["review"], parentBreadcrumb: "flow", callSite: "agent", occurrence: 1 }, run: { runId: "run", workflow: { name: "flow" } }, signal: new AbortController().signal };
+    extension.agentSetupHooks.fullyInspectable.setup(agent, context);
+    const prepared = { cwd, agentDir, model: { provider: "fixture", model: "fixture-model" }, tools: [], extensionFactories: [extensionFactory], initialPrompt: "initial", sessionLabel: "flow:review", piRuntime };
+    session = await agent.transport.createSession(prepared, { ...context, attempt: 1 });
+    await session.prompt("first");
+    pending = session.prompt("second");
+    while (paneRuns < 2) await new Promise((resolve) => globalThis.setImmediate(resolve));
+    const disposal = session.dispose();
+    assert.equal(await settlesWithin(disposal, 3_000), true, "disposal must terminate even though the launch never settles");
+    assert.ok(shutdownReasons.includes("quit"), "local session must be disposed despite the stalled launch");
+    assert.equal(launchReleased, false);
+  } finally {
+    releaseLaunch?.();
+    await Promise.allSettled([pending ?? Promise.resolve(), session?.dispose()]);
+    await fixture?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 void test("materializes a fresh session before launching a fully inspectable agent", async () => {
   const root = mkdtempSync(join(tmpdir(), "herdr-extension-fresh-session-"));
   const agentDir = join(root, "agent");
@@ -1342,6 +1392,7 @@ void test("relays generated tool bridge results, errors, and updates", async () 
     assert.deepEqual(calls, [{ toolCallId: "success-call", params: { mode: "success" } }]);
     assert.equal(bridgeContext.model, resolvedModel);
     assert.equal(bridgeContext.modelRegistry, resolvedRegistry);
+    assert.equal(bridgeContext.isProjectTrusted(), false, "unspecified project trust must fail closed for bridged tools");
     await assert.rejects(registered[0].execute("error-call", { mode: "error" }, controller.signal, () => {}), /tool failed/);
     assert.deepEqual(calls.at(-1), { toolCallId: "error-call", params: { mode: "error" } });
   } finally { controller.abort(); await session.dispose(); await rm(root, { recursive: true, force: true }); }
@@ -1391,4 +1442,225 @@ void test("bridges a custom tool with a model supplied only by an inline extensi
     await session.dispose();
     await rm(root, { recursive: true, force: true });
   }
+});
+void test("removes the tool bridge directory when the socket listen fails", async () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-bridge-listen-"));
+  const handoff = createLiveSessionHandoff();
+  handoff.observe({ type: "turn_started" });
+  const extension = createHerdrExtension({ agentDir: mkdtempSync(join(tmpdir(), "herdr-extension-bridge-fail-")), env: { HERDR_ENV: "1", HERDR_SOCKET_PATH: SOCKET_PATH, HERDR_PANE_ID: "pane" }, runner: async () => "" });
+  const session = { reference: { transport: "local", sessionId: "session", locator: { sessionFile: SESSION_FILE } }, abort: async () => {}, suspendForHandoff: async () => {}, resumeFromHandoff: async () => {}, getLastAssistant: () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] }) };
+  const opening = extension.agentAttemptActions.openLiveSession.run({ liveSession: session, prepared: { cwd: root, model: { provider: "openai", model: "gpt" }, tools: [], piRuntime }, handoff, attempt: { attempt: 1 }, agent: {}, run: {}, signal: new AbortController().signal, ui: {} });
+  // Force the bridge socket listen to fail; the bridge directory must not be left behind.
+  const before = readdirSync(tmpdir()).filter((name) => name.startsWith("pi-herdr-tools-"));
+  const originalListen = net.Server.prototype.listen;
+  net.Server.prototype.listen = function listen() { globalThis.queueMicrotask(() => this.emit("error", new Error("fake listen failure"))); return this; };
+  try {
+    handoff.observe({ type: "turn_end" });
+    await assert.rejects(opening, /fake listen failure/);
+    assert.deepEqual(readdirSync(tmpdir()).filter((name) => name.startsWith("pi-herdr-tools-") && !before.includes(name)), []);
+  } finally {
+    net.Server.prototype.listen = originalListen;
+    handoff.release();
+    await Promise.allSettled([opening]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+void test("closes the inspectable pane when a step after opening it fails", async () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-inspectable-post-open-"));
+  const agentDir = join(root, "agent");
+  const sessionFile = join(root, "session.jsonl");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(join(agentDir, "pi-extensible-workflows"), { recursive: true });
+  writeFileSync(join(agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ extensionSettings: { herdr: { enableFullyInspectableMode: true } } }));
+  writeFileSync(sessionFile, "{}\n");
+  const calls = [];
+  const runner = async (args) => { calls.push([...args]); return ""; };
+  const workspaces = { open: async () => ({ workspaceId: "ws", tabId: "tab-1", paneId: "pane-1" }), close: async () => {}, closeAll: async () => {} };
+  const extension = createHerdrExtension({ agentDir, env: { HERDR_ENV: "1", HERDR_SOCKET_PATH: SOCKET_PATH, HERDR_PANE_ID: "parent" }, runner, workspaces });
+  // The third reference read happens after the pane opens, forcing launchPane's failure path.
+  let referenceReads = 0;
+  const referenceValue = { transport: "local", sessionId: "session", locator: { sessionFile } };
+  const session = { suspendForHandoff: async () => {}, resumeFromHandoff: async () => {}, abort: async () => {}, dispose: async () => {} };
+  Object.defineProperty(session, "reference", { get() { referenceReads += 1; if (referenceReads === 3) throw new Error("post-open failure"); return referenceValue; } });
+  const agent = { transport: { id: "local", createSession: async () => session } };
+  const context = { identity: { structuralPath: [], callSite: "agent", occurrence: 1 }, run: { runId: "run", workflow: { name: "flow" } }, signal: new AbortController().signal };
+  extension.agentSetupHooks.fullyInspectable.setup(agent, context);
+  try {
+    await assert.rejects(agent.transport.createSession({ cwd: root, agentDir, model: { provider: "openai", model: "gpt" }, tools: [], extensionFactories: [], initialPrompt: "initial", sessionLabel: "flow:agent", piRuntime }, { ...context, attempt: 1 }), /post-open failure/);
+    assert.deepEqual(calls.filter(([command, subcommand]) => command === "tab" && subcommand === "close"), [["tab", "close", "tab-1"]]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+void test("abort closes the active Herdr pane so the remote agent stops", async () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-extension-abort-pane-"));
+  const agentDir = join(root, "agent");
+  const sessionFile = join(root, "session.jsonl");
+  mkdirSync(join(agentDir, "pi-extensible-workflows"), { recursive: true });
+  writeFileSync(join(agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ extensionSettings: { herdr: { enableFullyInspectableMode: true } } }));
+  writeFileSync(sessionFile, "{}\n");
+  const calls = [];
+  const ownership = [];
+  const runner = async (args) => {
+    calls.push([...args]);
+    if (args[0] === "workspace" && args[1] === "create") return JSON.stringify({ result: { workspace: { workspace_id: "workspace" }, tab: { tab_id: "root-tab" }, root_pane: { pane_id: "root-pane" } } });
+    if (args[0] === "tab" && args[1] === "create") return JSON.stringify({ result: { tab: { tab_id: "tab-1" }, root_pane: { pane_id: "pane-1" } } });
+    if (args[0] === "pane" && args[1] === "process-info") return JSON.stringify({ result: { process_info: { foreground_processes: [{ name: "node", argv: [process.execPath, piRuntime.entrypoint] }] } } });
+    if (args[0] === "agent" && args[1] === "get") return JSON.stringify({ result: { agent: { agent_status: "working" } } });
+    return "";
+  };
+  const extension = createHerdrExtension({ agentDir, env: { HERDR_ENV: "1", HERDR_SOCKET_PATH: SOCKET_PATH, HERDR_PANE_ID: "parent" }, runner });
+  const agent = { transport: { id: "local", async createSession(value) { return { reference: { transport: "local", sessionId: "session", locator: { sessionFile } }, suspendForHandoff: async () => ownership.push("suspend"), resumeFromHandoff: async () => ownership.push("resume"), abort: async () => { ownership.push("abort"); throw new Error("local abort failed"); }, getLastAssistant: () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] }), dispose: async () => {}, getState: () => ({ model: value.model, tools: value.tools }), getSessionStats: () => ({ tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 }) }; } } };
+  const controller = new AbortController();
+  const context = { identity: { structuralPath: ["review"], callSite: "agent", occurrence: 1 }, run: { runId: "run", workflow: { name: "flow" } }, signal: controller.signal };
+  extension.agentSetupHooks.fullyInspectable.setup(agent, context);
+  let session;
+  let pending;
+  try {
+    session = await agent.transport.createSession({ cwd: root, agentDir, model: { provider: "fake", model: "model" }, tools: [], initialPrompt: "initial", sessionLabel: "flow:review", piRuntime }, { ...context, attempt: 1 });
+    pending = session.prompt("work");
+    while (!calls.some(([command, subcommand]) => command === "pane" && subcommand === "run")) await new Promise((resolve) => globalThis.setImmediate(resolve));
+    // The local abort rejects, but the remote pane must still be closed; the local error is preserved.
+    await assert.rejects(session.abort(), /local abort failed/);
+    assert.deepEqual(ownership.filter((entry) => entry === "abort"), ["abort"]);
+    assert.deepEqual(calls.filter(([command, subcommand]) => command === "tab" && subcommand === "close"), [["tab", "close", "tab-1"]], "abort must close the active pane");
+    assert.equal(await settlesWithin(pending, 3_000), true, "aborting the pane must unblock the pending prompt");
+    await pending;
+  } finally { controller.abort(); await Promise.allSettled([pending ?? Promise.resolve(), session?.dispose()]); await rm(root, { recursive: true, force: true }); }
+});
+void test("pane cleanup continues after agent release fails", async () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-extension-cleanup-release-"));
+  const agentDir = join(root, "agent");
+  const sessionFile = join(root, "session.jsonl");
+  mkdirSync(join(agentDir, "pi-extensible-workflows"), { recursive: true });
+  writeFileSync(join(agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ extensionSettings: { herdr: { enableFullyInspectableMode: true } } }));
+  writeFileSync(sessionFile, "{}\n");
+  const calls = [];
+  const runner = async (args) => {
+    calls.push([...args]);
+    if (args[0] === "pane" && args[1] === "release-agent") throw new Error("release failed");
+    if (args[0] === "pane" && args[1] === "process-info") return JSON.stringify({ result: { process_info: { foreground_processes: [{ name: "node", argv: [process.execPath, piRuntime.entrypoint] }] } } });
+    if (args[0] === "agent" && args[1] === "get") return JSON.stringify({ result: { agent: { agent_status: "working" } } });
+    return "";
+  };
+  let runCommand;
+  let commandScript;
+  const workspaces = { open: async (_run, request) => { commandScript = /sh '([^']+)'$/.exec(request.command)?.[1]; runCommand = commandScript ? readFileSync(commandScript, "utf8") : request.command; return { workspaceId: "workspace", tabId: "tab", paneId: "pane" }; }, close: async () => {}, closeAll: async () => {} };
+  const extension = createHerdrExtension({ agentDir, env: { HERDR_ENV: "1", HERDR_SOCKET_PATH: SOCKET_PATH, HERDR_PANE_ID: "parent" }, runner, workspaces });
+  const agent = { transport: { id: "local", async createSession(value) { return { reference: { transport: "local", sessionId: "session", locator: { sessionFile } }, suspendForHandoff: async () => {}, resumeFromHandoff: async () => {}, abort: async () => {}, getLastAssistant: () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] }), dispose: async () => {}, getState: () => ({ model: value.model, tools: value.tools }), getSessionStats: () => ({ tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 }) }; } } };
+  const controller = new AbortController();
+  const context = { identity: { structuralPath: ["review"], callSite: "agent", occurrence: 1 }, run: { runId: "run", workflow: { name: "flow" } }, signal: controller.signal };
+  extension.agentSetupHooks.fullyInspectable.setup(agent, context);
+  let session;
+  let pending;
+  try {
+    session = await agent.transport.createSession({ cwd: root, agentDir, model: { provider: "fake", model: "model" }, tools: [], initialPrompt: "work", sessionLabel: "flow:review", piRuntime }, { ...context, attempt: 1 });
+    assert.ok(runCommand);
+    assert.ok(commandScript);
+    const inlinePath = /--extension '([^']*pi-herdr-extensions-[^']+\.mjs)'/.exec(runCommand)?.[1];
+    assert.ok(inlinePath);
+    const bridge = await generatedBridge(runCommand);
+    pending = session.prompt("work");
+    await bridge.handlers.get("agent_settled")({}, {});
+    assert.equal(await settlesWithin(pending, 3_000), true, "pane settlement must complete despite the release failure");
+    await pending;
+    assert.ok(calls.some(([command, subcommand]) => command === "pane" && subcommand === "release-agent"));
+    assert.equal(existsSync(bridge.extensionPath), false, "tool bridge must be removed despite the release failure");
+    assert.equal(existsSync(inlinePath), false, "inline extension must be removed despite the release failure");
+    assert.equal(existsSync(commandScript), false, "command files must be removed despite the release failure");
+  } finally { controller.abort(); await Promise.allSettled([pending ?? Promise.resolve(), session?.dispose()]); await rm(root, { recursive: true, force: true }); }
+});
+void test("does not execute a bridged tool when the signal is already aborted", async () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-extension-bridge-aborted-"));
+  const agentDir = join(root, "agent");
+  const sessionFile = join(root, "session.jsonl");
+  mkdirSync(join(agentDir, "pi-extensible-workflows"), { recursive: true });
+  writeFileSync(join(agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ extensionSettings: { herdr: { enableFullyInspectableMode: true } } }));
+  // No session file yet: materialization creates a valid one before the bridge context opens it.
+  let runCommand;
+  const runner = async (args) => {
+    if (args[0] === "pane" && args[1] === "process-info") return JSON.stringify({ result: { process_info: { foreground_processes: [{ name: "node", argv: [process.execPath, piRuntime.entrypoint] }] } } });
+    if (args[0] === "agent" && args[1] === "get") return JSON.stringify({ result: { agent: { agent_status: "working" } } });
+    return "";
+  };
+  const workspaces = { open: async (_run, request) => { const commandFile = /sh '([^']+)'$/.exec(request.command)?.[1]; runCommand = commandFile ? readFileSync(commandFile, "utf8") : request.command; return { workspaceId: "workspace", tabId: "tab", paneId: "pane" }; }, close: async () => {}, closeAll: async () => {} };
+  const calls = [];
+  const tool = { name: "guarded", label: "Guarded", description: "Guarded", parameters: { type: "object", properties: {}, additionalProperties: false }, async execute(toolCallId) { calls.push(toolCallId); return { content: [{ type: "text", text: "done" }] }; } };
+  const extension = createHerdrExtension({ agentDir, env: { HERDR_ENV: "1", HERDR_SOCKET_PATH: SOCKET_PATH, HERDR_PANE_ID: "parent" }, runner, workspaces });
+  const agent = { transport: { id: "local", async createSession(value) { return { reference: { transport: "local", sessionId: "session", locator: { sessionFile } }, getState: () => ({ model: value.model, tools: value.tools }), getHerdrModelContext: () => ({ model: { provider: "fake", id: "model" }, modelRegistry: { find: () => ({ provider: "fake", id: "model" }) } }), getSessionStats: () => ({ tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 }), abort: async () => {}, dispose: async () => {} }; } } };
+  const controller = new AbortController();
+  const context = { identity: { structuralPath: ["review"], callSite: "agent", occurrence: 1 }, run: { runId: "run", workflow: { name: "flow" } }, signal: controller.signal };
+  extension.agentSetupHooks.fullyInspectable.setup(agent, context);
+  let session;
+  try {
+    session = await agent.transport.createSession({ cwd: root, agentDir, model: { provider: "fake", model: "model" }, tools: [], customTools: [tool], initialPrompt: "work", sessionLabel: "flow:review", piRuntime }, { ...context, attempt: 1 });
+    assert.ok(runCommand);
+    const generated = await generatedBridge(runCommand);
+    const bridged = generated.tools.get("guarded");
+    assert.ok(bridged);
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(bridged.execute("aborted-call", {}, aborted.signal, () => {}), /aborted/);
+    assert.deepEqual(calls, [], "an already-aborted signal must execute no host tool");
+    await bridged.execute("live-call", {}, controller.signal, () => {});
+    assert.deepEqual(calls, ["live-call"]);
+  } finally { controller.abort(); await session?.dispose(); await rm(root, { recursive: true, force: true }); }
+});
+void test("loads a method-shorthand inline extension factory in the generated child bridge", async () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-extension-inline-method-"));
+  const agentDir = join(root, "agent");
+  const sessionFile = join(root, "session.jsonl");
+  mkdirSync(join(agentDir, "pi-extensible-workflows"), { recursive: true });
+  writeFileSync(join(agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ extensionSettings: { herdr: { enableFullyInspectableMode: true } } }));
+  writeFileSync(sessionFile, "{}\n");
+  let runCommand;
+  const runner = async (args) => {
+    if (args[0] === "pane" && args[1] === "process-info") return JSON.stringify({ result: { process_info: { foreground_processes: [{ name: "node", argv: [process.execPath, piRuntime.entrypoint] }] } } });
+    if (args[0] === "agent" && args[1] === "get") return JSON.stringify({ result: { agent: { agent_status: "working" } } });
+    return "";
+  };
+  const workspaces = { open: async (_run, request) => { const commandFile = /sh '([^']+)'$/.exec(request.command)?.[1]; runCommand = commandFile ? readFileSync(commandFile, "utf8") : request.command; return { workspaceId: "workspace", tabId: "tab", paneId: "pane" }; }, close: async () => {}, closeAll: async () => {} };
+  // Closure-free shorthand factories: the serialized child copy can only observe registrations on pi.
+  const extensionFactories = [
+    { name: "method-sync", factory(pi) { pi.on("method_sync_ready", () => {}); } },
+    { name: "method-async", async factory(pi) { pi.on("method_async_ready", () => {}); } },
+  ];
+  const extension = createHerdrExtension({ agentDir, env: { HERDR_ENV: "1", HERDR_SOCKET_PATH: SOCKET_PATH, HERDR_PANE_ID: "parent" }, runner, workspaces });
+  const agent = { transport: { id: "local", async createSession(value) { return { reference: { transport: "local", sessionId: "session", locator: { sessionFile } }, suspendForHandoff: async () => {}, resumeFromHandoff: async () => {}, abort: async () => {}, dispose: async () => {}, getState: () => ({ model: value.model, tools: value.tools }), getSessionStats: () => ({ tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 }) }; } } };
+  const controller = new AbortController();
+  const context = { identity: { structuralPath: ["review"], callSite: "agent", occurrence: 1 }, run: { runId: "run", workflow: { name: "flow" } }, signal: controller.signal };
+  extension.agentSetupHooks.fullyInspectable.setup(agent, context);
+  let session;
+  try {
+    session = await agent.transport.createSession({ cwd: root, agentDir, model: { provider: "fake", model: "model" }, tools: [], extensionFactories, initialPrompt: "work", sessionLabel: "flow:review", piRuntime }, { ...context, attempt: 1 });
+    assert.ok(runCommand);
+    const inlinePath = /--extension '([^']*pi-herdr-extensions-[^']+\.mjs)'/.exec(runCommand)?.[1];
+    assert.ok(inlinePath);
+    const inlineModule = await import(pathToFileURL(inlinePath).href);
+    const handlers = new Map();
+    await inlineModule.default({ on(name, handler) { handlers.set(name, handler); }, registerTool() {}, appendEntry() {} });
+    assert.ok(handlers.has("method_sync_ready"), "sync method-shorthand factory must load and run in the child");
+    assert.ok(handlers.has("method_async_ready"), "async method-shorthand factory must load and run in the child");
+    assert.ok(handlers.has("tool_execution_start"), "the appended timing factory must still load");
+  } finally { controller.abort(); await session?.dispose(); await rm(root, { recursive: true, force: true }); }
+});
+void test("does not open a pane when the launch signal is already aborted", async () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-extension-launch-aborted-"));
+  const agentDir = join(root, "agent");
+  const sessionFile = join(root, "session.jsonl");
+  mkdirSync(join(agentDir, "pi-extensible-workflows"), { recursive: true });
+  writeFileSync(join(agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ extensionSettings: { herdr: { enableFullyInspectableMode: true } } }));
+  let opens = 0;
+  const workspaces = { open: async () => { opens += 1; return { workspaceId: "workspace", tabId: "tab", paneId: "pane" }; }, close: async () => {}, closeAll: async () => {} };
+  const runner = async () => "";
+  const extension = createHerdrExtension({ agentDir, env: { HERDR_ENV: "1", HERDR_SOCKET_PATH: SOCKET_PATH, HERDR_PANE_ID: "parent" }, runner, workspaces });
+  const agent = { transport: { id: "local", async createSession(value) { return { reference: { transport: "local", sessionId: "session", locator: { sessionFile } }, suspendForHandoff: async () => {}, resumeFromHandoff: async () => {}, abort: async () => {}, dispose: async () => {}, getState: () => ({ model: value.model, tools: value.tools }), getSessionStats: () => ({ tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 }) }; } } };
+  const aborted = new AbortController();
+  aborted.abort();
+  const context = { identity: { structuralPath: ["review"], callSite: "agent", occurrence: 1 }, run: { runId: "run", workflow: { name: "flow" } }, signal: aborted.signal };
+  extension.agentSetupHooks.fullyInspectable.setup(agent, context);
+  try {
+    await assert.rejects(agent.transport.createSession({ cwd: root, agentDir, model: { provider: "fake", model: "model" }, tools: [], initialPrompt: "work", sessionLabel: "flow:review", piRuntime }, { ...context, attempt: 1 }), /aborted/);
+    assert.equal(opens, 0, "an already-aborted launch signal must open no pane");
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

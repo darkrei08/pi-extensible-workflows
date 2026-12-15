@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { createServer } from "node:http";
 import test from "node:test";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import type { DefaultResourceLoader, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { createLocalPiSession, FairAgentScheduler, flushExtensionProviders, localAgentTransport, prepareAgentSetupForInspection, WorkflowAgentExecutor, type AgentExecutionOptions, type AgentExecutionRoot, type AgentProgress, type SessionInput } from "../src/agent-execution.js";
+import { createLocalPiSession, FairAgentScheduler, flushExtensionProviders, getAgentAttempts, localAgentTransport, prepareAgentSetupForInspection, WorkflowAgentExecutor, type AgentExecutionOptions, type AgentExecutionRoot, type AgentProgress, type SessionInput } from "../src/agent-execution.js";
 import { AgentSession } from "@earendil-works/pi-coding-agent";
 import { reachableTools, sumAccounting, WorkflowError, type AgentExecutionResult, type AgentToolCallProgress } from "../src/index.js";
 import type { AgentResourcePolicy, JsonSchema } from "../src/types.js";
 import type { RunStore } from "../src/persistence.js";
+import { canonicalPath } from "../src/paths.js";
 import { testTransport, type TestPiSessionEvent } from "./test-transport.js";
 import { executeTool, executeToolUnchecked, testTransportContext } from "./support.js";
 import { defaultWorkflowResultSchema } from "../src/runtime/workflow-result.js";
@@ -224,7 +225,7 @@ void test("does not retry after terminal success persistence fails and preserves
   const executor = new WorkflowAgentExecutor(root, testTransport(async () => ({ sessionId: "success-persist", messages: [assistant("done")], getSessionStats: sessionStats, async prompt() { prompts += 1; }, dispose() {} })));
   await assert.rejects(executor.execute("work", { label: "worker", workflowName: "flow", retries: 1, onAttempt: (attempt) => { if (attempt.result !== undefined) { terminalAttempts += 1; throw new Error("persist failed"); } } }), (error: unknown) => {
     if (!(error instanceof Error)) return false;
-    thrownAttempts = (error as WorkflowError & { attempts?: typeof thrownAttempts }).attempts;
+    thrownAttempts = getAgentAttempts(error);
     return error.message === "persist failed";
   });
   assert.equal(prompts, 1);
@@ -238,7 +239,7 @@ void test("does not retry after terminal failure persistence fails and preserves
   const executor = new WorkflowAgentExecutor(root, testTransport(async () => ({ sessionId: "failure-persist", messages: [assistant("done")], getSessionStats: sessionStats, async prompt() { prompts += 1; throw new Error("agent failed"); }, dispose() {} })));
   await assert.rejects(executor.execute("work", { label: "worker", workflowName: "flow", retries: 1, onAttempt: (attempt) => { if (attempt.error !== undefined) { terminalAttempts += 1; throw new Error("persist failed"); } } }), (error: unknown) => {
     if (!(error instanceof Error)) return false;
-    thrownAttempts = (error as WorkflowError & { attempts?: typeof thrownAttempts }).attempts;
+    thrownAttempts = getAgentAttempts(error);
     return error.message === "persist failed";
   });
   assert.equal(prompts, 1);
@@ -251,7 +252,7 @@ void test("failed attempt disposal does not mask the agent failure", async () =>
   let attempts: readonly import("../src/agent-execution.js").AgentAttempt[] | undefined;
   await assert.rejects(executor.execute("work", { label: "worker", workflowName: "flow", retries: 1 }), (error: unknown) => {
     if (!(error instanceof Error)) return false;
-    attempts = (error as WorkflowError & { attempts?: typeof attempts }).attempts;
+    attempts = getAgentAttempts(error);
     return error.message === "primary prompt failure";
   });
   assert.equal(prompts, 2);
@@ -266,7 +267,7 @@ void test("does not retry after terminal success disposal fails and preserves at
   const executor = new WorkflowAgentExecutor(root, testTransport(async () => ({ sessionId: "success-dispose", messages: [assistant("done")], getSessionStats: sessionStats, async prompt() { prompts += 1; }, dispose() { disposals += 1; throw new Error("dispose failed"); } })));
   await assert.rejects(executor.execute("work", { label: "worker", workflowName: "flow", retries: 1 }), (error: unknown) => {
     if (!(error instanceof Error)) return false;
-    thrownAttempts = (error as WorkflowError & { attempts?: typeof thrownAttempts }).attempts;
+    thrownAttempts = getAgentAttempts(error);
     return error.message === "dispose failed";
   });
   assert.equal(prompts, 1);
@@ -1134,11 +1135,11 @@ void test("bare no-policy local sessions exclude the workflow host and retain co
   writeFileSync(join(agentDir, "auth.json"), "{}");
   const benignExtension = join(rootDir, "benign-extension.mjs");
   writeFileSync(benignExtension, `import { appendFileSync } from "node:fs"; export default function(pi) { pi.on("session_start", (event) => appendFileSync(${JSON.stringify(lifecycleFile)}, "start:" + event.reason + "\\n")); pi.on("session_shutdown", (event) => appendFileSync(${JSON.stringify(lifecycleFile)}, "shutdown:" + event.reason + "\\n")); }`);
-  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [realpathSync(process.cwd())], extensions: [join(process.cwd(), "dist/src/index.js"), benignExtension] }));
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [canonicalPath(process.cwd())], extensions: [join(process.cwd(), "dist/src/index.js"), benignExtension] }));
   try {
     const session = await createLocalPiSession({ cwd, agentDir, model: { provider: "openai-codex", model: "gpt-5.6-sol" }, tools: [], sessionLabel: "no-policy-extensions" });
     try {
-      assert.deepEqual(session.getResourceInspection().extensions, [realpathSync(benignExtension), realpathSync(join(process.cwd(), "dist/trajectory/index.js")), "builtin:codemode", "builtin:tool-search", "builtin:mcp"]);
+      assert.deepEqual(session.getResourceInspection().extensions, [canonicalPath(benignExtension), canonicalPath(join(process.cwd(), "dist/trajectory/index.js")), "builtin:codemode", "builtin:tool-search", "builtin:mcp"]);
       assert.deepEqual(readFileSync(lifecycleFile, "utf8").trim().split("\n"), ["start:startup"]);
     } finally {
       await session.dispose();
@@ -1216,7 +1217,7 @@ void test("local session can retry after a failed resume", async () => {
     assert.ok(resume);
     await session.suspendForHandoff?.();
     rmSync(sessionFile, { force: true });
-    mkdirSync(sessionFile);
+    mkdirSync(sessionFile, { recursive: true });
     await assert.rejects(resume(), /EISDIR/);
     rmSync(sessionFile, { recursive: true, force: true });
     await assert.doesNotReject(resume());
@@ -1487,7 +1488,7 @@ void test("local transport waits for every in-flight prompt before disposing", a
     events.push(`prompt-end:${text}`);
   };
   AgentSession.prototype.abort = async function () { events.push("abort"); };
-  AgentSession.prototype.dispose = function () { events.push("dispose"); };
+  AgentSession.prototype.dispose = function (this: AgentSession) { events.push("dispose"); Reflect.apply(originalDispose.value as (this: AgentSession) => void, this, []); };
   try {
     const prepared = { cwd: process.cwd(), model: { provider: "openai-codex", model: "gpt-5.6-sol", thinking: "medium" }, tools: [], sessionLabel: "async-multi-dispose-contract" } satisfies import("../src/types.js").PreparedAgentSession;
     const session = await localAgentTransport.createSession(prepared, testTransportContext);
@@ -2187,7 +2188,7 @@ void test("setup hooks may narrow the prepared resource policy", async () => {
   }
 });
 void test("setup hooks canonicalize relative extension narrowing", async () => {
-  const rootDir = mkdtempSync(join(realpathSync(tmpdir()), "pi-extensible-workflows-hook-extension-policy-"));
+  const rootDir = mkdtempSync(join(canonicalPath(tmpdir()), "pi-extensible-workflows-hook-extension-policy-"));
   const agentDir = join(rootDir, "agent");
   const cwd = join(rootDir, "project");
   const extensionsDir = join(cwd, "extensions");
@@ -2206,9 +2207,9 @@ void test("setup hooks canonicalize relative extension narrowing", async () => {
   let session: Awaited<ReturnType<typeof createLocalPiSession>> | undefined;
   try {
     session = await createLocalPiSession(prepared.setup.sessionInput);
-    const extensionPaths = session.herdrResourcePaths?.extensions ?? [];
-    assert.ok(extensionPaths.includes(keptExtension));
-    assert.equal(extensionPaths.includes(disabledExtension), false);
+    const extensionPaths = (session.herdrResourcePaths?.extensions ?? []).map((extensionPath) => canonicalPath(extensionPath));
+    assert.ok(extensionPaths.includes(canonicalPath(keptExtension)));
+    assert.equal(extensionPaths.includes(canonicalPath(disabledExtension)), false);
   } finally {
     await session?.dispose();
     rmSync(rootDir, { recursive: true, force: true });
@@ -2288,7 +2289,7 @@ void test("excludes workflow host entries from another installed package copy", 
   try {
     session = await createLocalPiSession({ cwd, agentDir, model: { provider: "openai-codex", model: "gpt-5.6-sol" }, tools: [], sessionLabel: "host-copy", resourcePolicy });
     assert.equal(existsSync(marker), false);
-    assert.ok(!session.herdrResourcePaths?.extensions.includes(realpathSync(hostEntry)));
+    assert.ok(!session.herdrResourcePaths?.extensions.includes(canonicalPath(hostEntry)));
   } finally {
     await session?.dispose();
     rmSync(rootDir, { recursive: true, force: true });
@@ -2297,86 +2298,93 @@ void test("excludes workflow host entries from another installed package copy", 
 
 void test("filters excluded native extensions before factories and skills before session registration", async () => {
   const fixtureRoot = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-resource-loader-"));
-  const physicalRoot = join(fixtureRoot, "physical");
-  const rootDir = join(fixtureRoot, "alias");
-  mkdirSync(physicalRoot);
-  symlinkSync(physicalRoot, rootDir, process.platform === "win32" ? "junction" : "dir");
-  const agentDir = join(rootDir, "agent");
-  const cwd = join(rootDir, "project");
-  const projectExtensions = join(cwd, ".pi", "extensions");
-  const projectSkills = join(cwd, ".pi", "skills");
-  mkdirSync(projectExtensions, { recursive: true });
-  mkdirSync(projectSkills, { recursive: true });
-  mkdirSync(join(agentDir, "extensions"), { recursive: true });
-  writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: {} }));
-  writeFileSync(join(agentDir, "auth.json"), "{}");
-  const disabledExtension = join(agentDir, "extensions", "disabled (1).ts");
-  const allowedExtension = join(agentDir, "extensions", "allowed.ts");
-  const disabledMarker = join(rootDir, "disabled-extension-ran");
-  const allowedMarker = join(rootDir, "allowed-extension-ran");
-  const projectDisabledExtension = join(projectExtensions, "disabled.ts");
-  const projectAllowedExtension = join(projectExtensions, "allowed.ts");
-  const projectDisabledMarker = join(rootDir, "project-disabled-extension-ran");
-  const projectAllowedMarker = join(rootDir, "project-allowed-extension-ran");
-  writeFileSync(disabledExtension, `import { writeFileSync } from "node:fs"; export default function() { writeFileSync(${JSON.stringify(disabledMarker)}, "ran"); }`);
-  writeFileSync(allowedExtension, `import { writeFileSync } from "node:fs"; export default function() { writeFileSync(${JSON.stringify(allowedMarker)}, "ran"); }`);
-  writeFileSync(projectDisabledExtension, `import { writeFileSync } from "node:fs"; export default function() { writeFileSync(${JSON.stringify(projectDisabledMarker)}, "ran"); }`);
-  writeFileSync(projectAllowedExtension, `import { writeFileSync } from "node:fs"; export default function() { writeFileSync(${JSON.stringify(projectAllowedMarker)}, "ran"); }`);
-  const skillsDir = join(agentDir, "skills");
-  mkdirSync(join(skillsDir, "disabled-skill"), { recursive: true });
-  mkdirSync(join(skillsDir, "kept-skill"), { recursive: true });
-  writeFileSync(join(skillsDir, "disabled-skill", "SKILL.md"), "---\nname: disabled-skill\ndescription: Disabled\n---\nDisabled");
-  writeFileSync(join(skillsDir, "kept-skill", "SKILL.md"), "---\nname: kept-skill\ndescription: Kept\n---\nKept");
-  mkdirSync(join(projectSkills, "project-disabled-skill"), { recursive: true });
-  mkdirSync(join(projectSkills, "project-kept-skill"), { recursive: true });
-  writeFileSync(join(projectSkills, "project-disabled-skill", "SKILL.md"), "---\nname: project-disabled-skill\ndescription: Disabled project skill\n---\nDisabled");
-  writeFileSync(join(projectSkills, "project-kept-skill", "SKILL.md"), "---\nname: project-kept-skill\ndescription: Kept project skill\n---\nKept");
-  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ extensions: [disabledExtension, allowedExtension], skills: [skillsDir] }));
-  writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ extensions: [projectDisabledExtension, projectAllowedExtension], skills: [projectSkills] }));
-  const resourcePolicy: AgentResourcePolicy = { globalSettingsPath: "/workflow/settings.json", projectSettingsPath: "/project/.pi/pi-extensible-workflows/settings.json", projectTrusted: false, global: { skills: ["*", "!disabled-skill"], extensions: ["**/*", `!${realpathSync(disabledExtension)}`] }, project: { skills: [], extensions: [] }, effective: { skills: ["*", "!disabled-skill"], extensions: ["**/*", `!${realpathSync(disabledExtension)}`] }, unmatchedSkills: [], unmatchedExtensions: [], selectorSources: { global: { skills: ["*", "!disabled-skill"], extensions: ["**/*", `!${realpathSync(disabledExtension)}`] }, project: {} } };
-  const session = await createLocalPiSession({ cwd, agentDir, model: { provider: "openai-codex", model: "gpt-5.6-sol" }, tools: ["read"], sessionLabel: "resource-filter", resourcePolicy, extensionFactories: [() => {}] });
-  const loaded = (session as typeof session & { resourceLoader: { getSkills(): { skills: Array<{ name: string }> }; getExtensions(): { extensions: Array<{ resolvedPath: string }> } } }).resourceLoader;
-  const resourcePaths = session.herdrResourcePaths;
-  assert.ok(resourcePaths);
-  assert.deepEqual(resourcePaths.extensions, [realpathSync(allowedExtension), "builtin:codemode", "builtin:tool-search", "builtin:mcp"]);
-  assert.ok(resourcePaths.skills.includes(realpathSync(join(skillsDir, "kept-skill", "SKILL.md"))));
-  assert.equal(resourcePaths.skills.some((path) => path.includes("disabled-skill")), false);
-  assert.equal(existsSync(disabledMarker), false);
-  assert.equal(existsSync(allowedMarker), true);
-  assert.equal(existsSync(projectDisabledMarker), false);
-  assert.equal(existsSync(projectAllowedMarker), false);
-  const skillNames = loaded.getSkills().skills.map(({ name }) => name);
-  assert.ok(skillNames.includes("kept-skill"));
-  assert.equal(skillNames.includes("disabled-skill"), false);
-  assert.equal(skillNames.includes("project-disabled-skill"), false);
-  assert.equal(skillNames.includes("project-kept-skill"), false);
-  assert.ok(loaded.getExtensions().extensions.every(({ resolvedPath }) => resolvedPath !== realpathSync(disabledExtension)));
-  assert.match(session.systemPrompt ?? "", /kept-skill/);
-  assert.doesNotMatch(session.systemPrompt ?? "", /disabled-skill/);
-  const commands = (session as typeof session & { _extensionRunner: { runtime: { getCommands(): Array<{ name: string }> } } })._extensionRunner.runtime.getCommands();
-  assert.ok(commands.some(({ name }) => name === "skill:kept-skill"));
-  const preparedPrompt = await session.preparePrompt("/skill:kept-skill");
-  assert.equal(preparedPrompt.diagnostics.length, 0);
-  assert.match(preparedPrompt.expandedPrompt, /Kept/);
-  assert.equal(commands.some(({ name }) => name === "skill:disabled-skill"), false);
-  assert.deepEqual(resourcePolicy.unmatchedSkills, []);
-  assert.deepEqual(resourcePolicy.unmatchedExtensions, []);
-  await session.dispose();
-  const trustedPolicy = { globalSettingsPath: "/global/settings.json", projectSettingsPath: "/project/.pi/pi-extensible-workflows/settings.json", projectTrusted: true, global: { skills: ["*", "!disabled-skill"], extensions: ["**/*", `!${realpathSync(disabledExtension)}`] }, project: { skills: ["*", "!project-disabled-skill"], extensions: ["**/*", `!${realpathSync(projectDisabledExtension)}`] }, effective: { skills: ["*", "!disabled-skill", "*", "!project-disabled-skill"], extensions: ["**/*", `!${realpathSync(disabledExtension)}`, "**/*", `!${realpathSync(projectDisabledExtension)}`] }, unmatchedSkills: [], unmatchedExtensions: [], selectorSources: { global: { skills: ["*", "!disabled-skill"], extensions: ["**/*", `!${realpathSync(disabledExtension)}`] }, project: { skills: ["*", "!project-disabled-skill"], extensions: ["**/*", `!${realpathSync(projectDisabledExtension)}`] } } };
-  const trusted = await createLocalPiSession({ cwd, agentDir, model: { provider: "openai-codex", model: "gpt-5.6-sol" }, tools: ["read"], sessionLabel: "resource-trusted", resourcePolicy: trustedPolicy });
-  const trustedLoaded = (trusted as typeof trusted & { resourceLoader: { getSkills(): { skills: Array<{ name: string }> }; getExtensions(): { extensions: Array<{ resolvedPath: string }> } } }).resourceLoader;
-  assert.equal(existsSync(projectDisabledMarker), false);
-  assert.equal(existsSync(projectAllowedMarker), true);
-  const trustedSkillNames = trustedLoaded.getSkills().skills.map(({ name }) => name);
-  assert.ok(trustedSkillNames.includes("project-kept-skill"));
-  assert.equal(trustedSkillNames.includes("project-disabled-skill"), false);
-  assert.ok(trustedLoaded.getExtensions().extensions.every(({ resolvedPath }) => resolvedPath !== resolve(projectDisabledExtension)));
-  assert.deepEqual(trustedPolicy.unmatchedSkills, []);
-  assert.deepEqual(trustedPolicy.unmatchedExtensions, []);
-  await trusted.dispose();
-  const parent = await createLocalPiSession({ cwd, agentDir, model: { provider: "openai-codex", model: "gpt-5.6-sol" }, tools: ["read"], sessionLabel: "resource-parent" });
-  assert.match(parent.systemPrompt ?? "", /disabled-skill/);
-  await parent.dispose();
+  let session: Awaited<ReturnType<typeof createLocalPiSession>> | undefined;
+  let trusted: Awaited<ReturnType<typeof createLocalPiSession>> | undefined;
+  let parent: Awaited<ReturnType<typeof createLocalPiSession>> | undefined;
+  try {
+    const physicalRoot = join(fixtureRoot, "physical");
+    const rootDir = join(fixtureRoot, "alias");
+    mkdirSync(physicalRoot);
+    symlinkSync(physicalRoot, rootDir, process.platform === "win32" ? "junction" : "dir");
+    const agentDir = join(rootDir, "agent");
+    const cwd = join(rootDir, "project");
+    const projectExtensions = join(cwd, ".pi", "extensions");
+    const projectSkills = join(cwd, ".pi", "skills");
+    mkdirSync(projectExtensions, { recursive: true });
+    mkdirSync(projectSkills, { recursive: true });
+    mkdirSync(join(agentDir, "extensions"), { recursive: true });
+    writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: {} }));
+    writeFileSync(join(agentDir, "auth.json"), "{}");
+    const disabledExtension = join(agentDir, "extensions", "disabled (1).ts");
+    const allowedExtension = join(agentDir, "extensions", "allowed.ts");
+    const disabledMarker = join(rootDir, "disabled-extension-ran");
+    const allowedMarker = join(rootDir, "allowed-extension-ran");
+    const projectDisabledExtension = join(projectExtensions, "disabled.ts");
+    const projectAllowedExtension = join(projectExtensions, "allowed.ts");
+    const projectDisabledMarker = join(rootDir, "project-disabled-extension-ran");
+    const projectAllowedMarker = join(rootDir, "project-allowed-extension-ran");
+    writeFileSync(disabledExtension, `import { writeFileSync } from "node:fs"; export default function() { writeFileSync(${JSON.stringify(disabledMarker)}, "ran"); }`);
+    writeFileSync(allowedExtension, `import { writeFileSync } from "node:fs"; export default function() { writeFileSync(${JSON.stringify(allowedMarker)}, "ran"); }`);
+    writeFileSync(projectDisabledExtension, `import { writeFileSync } from "node:fs"; export default function() { writeFileSync(${JSON.stringify(projectDisabledMarker)}, "ran"); }`);
+    writeFileSync(projectAllowedExtension, `import { writeFileSync } from "node:fs"; export default function() { writeFileSync(${JSON.stringify(projectAllowedMarker)}, "ran"); }`);
+    const skillsDir = join(agentDir, "skills");
+    mkdirSync(join(skillsDir, "disabled-skill"), { recursive: true });
+    mkdirSync(join(skillsDir, "kept-skill"), { recursive: true });
+    writeFileSync(join(skillsDir, "disabled-skill", "SKILL.md"), "---\nname: disabled-skill\ndescription: Disabled\n---\nDisabled");
+    writeFileSync(join(skillsDir, "kept-skill", "SKILL.md"), "---\nname: kept-skill\ndescription: Kept\n---\nKept");
+    mkdirSync(join(projectSkills, "project-disabled-skill"), { recursive: true });
+    mkdirSync(join(projectSkills, "project-kept-skill"), { recursive: true });
+    writeFileSync(join(projectSkills, "project-disabled-skill", "SKILL.md"), "---\nname: project-disabled-skill\ndescription: Disabled project skill\n---\nDisabled");
+    writeFileSync(join(projectSkills, "project-kept-skill", "SKILL.md"), "---\nname: project-kept-skill\ndescription: Kept project skill\n---\nKept");
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ extensions: [disabledExtension, allowedExtension], skills: [skillsDir] }));
+    writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ extensions: [projectDisabledExtension, projectAllowedExtension], skills: [projectSkills] }));
+    const resourcePolicy: AgentResourcePolicy = { globalSettingsPath: "/workflow/settings.json", projectSettingsPath: "/project/.pi/pi-extensible-workflows/settings.json", projectTrusted: false, global: { skills: ["*", "!disabled-skill"], extensions: ["**/*", `!${canonicalPath(disabledExtension)}`] }, project: { skills: [], extensions: [] }, effective: { skills: ["*", "!disabled-skill"], extensions: ["**/*", `!${canonicalPath(disabledExtension)}`] }, unmatchedSkills: [], unmatchedExtensions: [], selectorSources: { global: { skills: ["*", "!disabled-skill"], extensions: ["**/*", `!${canonicalPath(disabledExtension)}`] }, project: {} } };
+    session = await createLocalPiSession({ cwd, agentDir, model: { provider: "openai-codex", model: "gpt-5.6-sol" }, tools: ["read"], sessionLabel: "resource-filter", resourcePolicy, extensionFactories: [() => {}] });
+    const loaded = (session as typeof session & { resourceLoader: { getSkills(): { skills: Array<{ name: string }> }; getExtensions(): { extensions: Array<{ resolvedPath: string }> } } }).resourceLoader;
+    const resourcePaths = session.herdrResourcePaths;
+    assert.ok(resourcePaths);
+    assert.deepEqual(resourcePaths.extensions, [canonicalPath(allowedExtension), "builtin:codemode", "builtin:tool-search", "builtin:mcp"]);
+    assert.ok(resourcePaths.skills.includes(canonicalPath(join(skillsDir, "kept-skill", "SKILL.md"))));
+    assert.equal(resourcePaths.skills.some((path) => path.includes("disabled-skill")), false);
+    assert.equal(existsSync(disabledMarker), false);
+    assert.equal(existsSync(allowedMarker), true);
+    assert.equal(existsSync(projectDisabledMarker), false);
+    assert.equal(existsSync(projectAllowedMarker), false);
+    const skillNames = loaded.getSkills().skills.map(({ name }) => name);
+    assert.ok(skillNames.includes("kept-skill"));
+    assert.equal(skillNames.includes("disabled-skill"), false);
+    assert.equal(skillNames.includes("project-disabled-skill"), false);
+    assert.equal(skillNames.includes("project-kept-skill"), false);
+    assert.ok(loaded.getExtensions().extensions.every(({ resolvedPath }) => resolvedPath !== canonicalPath(disabledExtension)));
+    assert.match(session.systemPrompt ?? "", /kept-skill/);
+    assert.doesNotMatch(session.systemPrompt ?? "", /disabled-skill/);
+    const commands = (session as typeof session & { _extensionRunner: { runtime: { getCommands(): Array<{ name: string }> } } })._extensionRunner.runtime.getCommands();
+    assert.ok(commands.some(({ name }) => name === "skill:kept-skill"));
+    const preparedPrompt = await session.preparePrompt("/skill:kept-skill");
+    assert.equal(preparedPrompt.diagnostics.length, 0);
+    assert.match(preparedPrompt.expandedPrompt, /Kept/);
+    assert.equal(commands.some(({ name }) => name === "skill:disabled-skill"), false);
+    assert.deepEqual(resourcePolicy.unmatchedSkills, []);
+    assert.deepEqual(resourcePolicy.unmatchedExtensions, []);
+    const trustedPolicy = { globalSettingsPath: "/global/settings.json", projectSettingsPath: "/project/.pi/pi-extensible-workflows/settings.json", projectTrusted: true, global: { skills: ["*", "!disabled-skill"], extensions: ["**/*", `!${canonicalPath(disabledExtension)}`] }, project: { skills: ["*", "!project-disabled-skill"], extensions: ["**/*", `!${canonicalPath(projectDisabledExtension)}`] }, effective: { skills: ["*", "!disabled-skill", "*", "!project-disabled-skill"], extensions: ["**/*", `!${canonicalPath(disabledExtension)}`, "**/*", `!${canonicalPath(projectDisabledExtension)}`] }, unmatchedSkills: [], unmatchedExtensions: [], selectorSources: { global: { skills: ["*", "!disabled-skill"], extensions: ["**/*", `!${canonicalPath(disabledExtension)}`] }, project: { skills: ["*", "!project-disabled-skill"], extensions: ["**/*", `!${canonicalPath(projectDisabledExtension)}`] } } };
+    trusted = await createLocalPiSession({ cwd, agentDir, model: { provider: "openai-codex", model: "gpt-5.6-sol" }, tools: ["read"], sessionLabel: "resource-trusted", resourcePolicy: trustedPolicy });
+    const trustedLoaded = (trusted as typeof trusted & { resourceLoader: { getSkills(): { skills: Array<{ name: string }> }; getExtensions(): { extensions: Array<{ resolvedPath: string }> } } }).resourceLoader;
+    assert.equal(existsSync(projectDisabledMarker), false);
+    assert.equal(existsSync(projectAllowedMarker), true);
+    const trustedSkillNames = trustedLoaded.getSkills().skills.map(({ name }) => name);
+    assert.ok(trustedSkillNames.includes("project-kept-skill"));
+    assert.equal(trustedSkillNames.includes("project-disabled-skill"), false);
+    assert.ok(trustedLoaded.getExtensions().extensions.every(({ resolvedPath }) => resolvedPath !== canonicalPath(projectDisabledExtension)));
+    assert.deepEqual(trustedPolicy.unmatchedSkills, []);
+    assert.deepEqual(trustedPolicy.unmatchedExtensions, []);
+    parent = await createLocalPiSession({ cwd, agentDir, model: { provider: "openai-codex", model: "gpt-5.6-sol" }, tools: ["read"], sessionLabel: "resource-parent" });
+    assert.match(parent.systemPrompt ?? "", /disabled-skill/);
+  } finally {
+    await session?.dispose();
+    await trusted?.dispose();
+    await parent?.dispose();
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
 });
 
 void test("agent sessions load Pi built-in extensions under settings and workflow selectors", async () => {
@@ -2458,7 +2466,7 @@ void test("loads workflow SYSTEM.md with project trust and precedence", async ()
   }
 });
 void test("applies ordered minimatch resource selectors and records concrete matches", async () => {
-  const rootDir = realpathSync(mkdtempSync(join(tmpdir(), "pi-extensible-workflows-resource-globs-")));
+  const rootDir = canonicalPath(mkdtempSync(join(tmpdir(), "pi-extensible-workflows-resource-globs-")));
   const agentDir = join(rootDir, "agent");
   const cwd = join(rootDir, "project");
   mkdirSync(join(agentDir, "extensions"), { recursive: true });
@@ -2472,13 +2480,13 @@ void test("applies ordered minimatch resource selectors and records concrete mat
   writeFileSync(allowedExtension, "export default function() {}");
   writeFileSync(join(agentDir, "skills", "disabled-skill", "SKILL.md"), "---\nname: disabled-skill\ndescription: Disabled\n---\nDisabled");
   writeFileSync(join(agentDir, "skills", "kept-skill", "SKILL.md"), "---\nname: kept-skill\ndescription: Kept\n---\nKept");
-  const resourcePolicy: AgentResourcePolicy = { globalSettingsPath: "/workflow/settings.json", projectSettingsPath: "/project/.pi/pi-extensible-workflows/settings.json", projectTrusted: false, global: { skills: ["*", "!disabled-*"], extensions: ["**/*", `!${realpathSync(disabledExtension)}`] }, project: { skills: [], extensions: [] }, effective: { skills: ["*", "!disabled-*"], extensions: ["**/*", `!${realpathSync(disabledExtension)}`] }, unmatchedSkills: [], unmatchedExtensions: [], selectorSources: { global: { skills: ["*", "!disabled-*"], extensions: ["**/*", `!${realpathSync(disabledExtension)}`] }, project: {} } };
+  const resourcePolicy: AgentResourcePolicy = { globalSettingsPath: "/workflow/settings.json", projectSettingsPath: "/project/.pi/pi-extensible-workflows/settings.json", projectTrusted: false, global: { skills: ["*", "!disabled-*"], extensions: ["**/*", `!${canonicalPath(disabledExtension)}`] }, project: { skills: [], extensions: [] }, effective: { skills: ["*", "!disabled-*"], extensions: ["**/*", `!${canonicalPath(disabledExtension)}`] }, unmatchedSkills: [], unmatchedExtensions: [], selectorSources: { global: { skills: ["*", "!disabled-*"], extensions: ["**/*", `!${canonicalPath(disabledExtension)}`] }, project: {} } };
   const session = await createLocalPiSession({ cwd, agentDir, model: { provider: "openai-codex", model: "gpt-5.6-sol" }, tools: ["read"], sessionLabel: "resource-glob", resourcePolicy });
   const loaded = (session as typeof session & { resourceLoader: { getSkills(): { skills: Array<{ name: string }> }; getExtensions(): { extensions: Array<{ resolvedPath: string }> } } }).resourceLoader;
   const skillNames = loaded.getSkills().skills.map(({ name }) => name);
   assert.ok(skillNames.includes("kept-skill"));
   assert.equal(skillNames.includes("disabled-skill"), false);
-  assert.deepEqual(loaded.getExtensions().extensions.map(({ resolvedPath }) => resolvedPath.startsWith("builtin:") ? resolvedPath : resolve(resolvedPath)), [resolve(allowedExtension), "builtin:codemode", "builtin:tool-search", "builtin:mcp"]);
+  assert.deepEqual(loaded.getExtensions().extensions.map(({ resolvedPath }) => resolvedPath.startsWith("builtin:") ? resolvedPath : canonicalPath(resolvedPath)), [canonicalPath(allowedExtension), "builtin:codemode", "builtin:tool-search", "builtin:mcp"]);
   assert.deepEqual(resourcePolicy.selectedSkills, ["kept-skill"]);
   await session.dispose();
 });
