@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { constants, existsSync, readFileSync } from "node:fs";
 import { copyFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -47,7 +47,7 @@ export interface PiResourceInspection {
   readonly systemPromptSource?: string;
 }
 import type { AgentPreparation, AgentPreparationContext, PreparedAgentConfiguration, RegisteredAgentPreparationHook, AgentAccounting, AgentActivity, AgentContinuity, AgentIdentity, AgentResourceInspection, AgentResourcePolicy, AgentResourceSelectors, AgentResourceSelectorSources, AgentSetup, AgentSetupSummary, AgentTransport, AgentTransportContext, ContextFileScope, GovernedChildBrief, JsonSchema, JsonValue, LiveSessionHandoff, ModelSpec, PiRuntimeLaunchInfo, PreparedAgentSession, RegisteredAgentSetupHook, SessionInput, WorkflowAgentMessage, WorkflowAgentSession, WorkflowAgentSessionEvent, WorkflowAgentSessionReference, WorkflowAgentSessionState, WorkflowAgentSessionStats, WorkflowAgentTurnResult, WorkflowExtensionSettings, WorkflowExtensionSettingsValidatorContext, WorkflowRunContext, WorkflowSessionStartEvent } from "./types.js";
-import { SerialLane, assertModelThinking, byPriorityThenName, deepFreeze, errorCode, errorText, jsonObject, jsonValue, object, physicalModel, resolveModelReference, resourcePatternHasMagic, selectResourcesByLayers, modelCapability, unmatchedResourcePatterns } from "./utils.js";
+import { SerialLane, assertModelThinking, byPriorityThenName, deepFreeze, errorCode, errorText, isNodeError, jsonObject, jsonValue, object, physicalModel, resolveModelReference, resourcePatternHasMagic, selectResourcesByLayers, modelCapability, unmatchedResourcePatterns } from "./utils.js";
 import { SETTLED_AGENT_STATES, WorkflowError, isContextFileScope, zeroAccounting, type AgentState, type WorkflowErrorCode } from "./types.js";
 import { AgentAdmissionController, type AdmissionFootprintClass, type AdmissionReservation } from "./agent-admission.js";
 import { createLiveSessionHandoff } from "./session-handoff.js";
@@ -154,6 +154,9 @@ function parseModel(value: string | undefined, fallback: ModelSpec, aliases: Rea
   return resolveModelReference(value, aliases, knownModels, settingsPath);
 }
 
+const RESEARCHER_TOOLS = ["research_search", "research_read", "research_status"] as const;
+const RESEARCHER_EXTENSION = "**/pi-data-search/**";
+
 async function authorizedResources(root: AgentExecutionRoot, cwd: string, options: AgentExecutionOptions): Promise<{ tools: string[]; skills: string[]; extensions: string[] }> {
   const agentDir = root.agentDir ?? getAgentDir();
   const trusted = root.projectTrusted ?? false;
@@ -180,8 +183,10 @@ function validatePreparedConfiguration(root: AgentExecutionRoot, configuration: 
   const excludeTools = configuration.excludeTools;
   try { validateAgentOptions({ excludeTools }); } catch { throw new WorkflowError(code, "Invalid prepared excludeTools"); }
   if (!Array.isArray(excludeTools) || tools.some((tool) => excludeTools.includes(tool))) throw new WorkflowError(code, "Prepared excludeTools contradict the prepared tools");
-  validateSelectorList(configuration.skills, "configuration", "skills", "INVALID_METADATA", false);
-  validateSelectorList(configuration.extensions, "configuration", "extensions", "INVALID_METADATA", false);
+  const skills = validateSelectorList(configuration.skills, "configuration", "skills", "INVALID_METADATA", false);
+  if (skills === undefined) throw new WorkflowError(code, "Prepared skills are missing");
+  const extensions = validateSelectorList(configuration.extensions, "configuration", "extensions", "INVALID_METADATA", false);
+  if (extensions === undefined) throw new WorkflowError(code, "Prepared extensions are missing");
   if (resumed) for (const key of ["skills", "extensions"] as const) {
     const selectors = configuration[key];
     const selected = selectors.slice(selectors.lastIndexOf("!*") + 1);
@@ -960,12 +965,22 @@ function agentSetupSummary(setup: AgentSetup, hookNames: readonly string[]): Age
 export type PreparedAgentSetup = { setup: AgentSetup; summary: AgentSetupSummary; failure?: { error: unknown; hook?: string } };
 /** Each attempt opens its own copy of the turn input, so messages a failed attempt appended never re-enter the next one. */
 async function attemptSessionInput(source: string, attempt: number): Promise<string> {
-  const target = join(dirname(source), `${basename(source, ".jsonl")}-attempt-${String(attempt)}.jsonl`);
-  await copyFile(source, target);
-  return target;
+  const directory = dirname(source);
+  const name = `${basename(source, ".jsonl")}-attempt-${String(attempt)}`;
+  for (let collision = 1; collision <= 1_000; collision += 1) {
+    const target = join(directory, `${name}${collision === 1 ? "" : `-${String(collision)}`}.jsonl`);
+    try {
+      await copyFile(source, target, constants.COPYFILE_EXCL);
+      return target;
+    } catch (error) {
+      if (!isNodeError(error, "EEXIST")) throw error;
+    }
+  }
+  throw new WorkflowError("AGENT_FAILED", `Attempt session input destination is already occupied for ${name}`);
 }
 async function prepareAgentSetup(root: AgentExecutionRoot, transport: AgentTransport, task: string, options: AgentExecutionOptions, resolved: { model: ModelSpec; tools: readonly string[]; systemPrompt?: string; systemPromptAppend: string; contextFiles?: readonly ContextFileScope[] }, cwd: string, attempt: number, signal: AbortSignal | undefined, customTools: readonly ToolDefinition[], resultTool: ToolDefinition | undefined, inspection = false): Promise<PreparedAgentSetup> {
   const setupSignal = signal ?? root.runContext?.signal ?? new AbortController().signal;
+  const resultToolName = resultTool?.name;
   const baselineOptions = structuredClone(options.agentOptions ?? {});
   const baseResourcePolicy = await root.agentResourcePolicy?.();
   const configuration = options.configuration;
@@ -1014,9 +1029,8 @@ async function prepareAgentSetup(root: AgentExecutionRoot, transport: AgentTrans
     // Pi derives trust, settings and .pi resources from cwd, so neither the session input nor a cwd option may move it.
     if (changedOption(setup.options, baselineOptions, "cwd") || !sameFilesystemPath(cwd, setup.sessionInput.cwd)) throw new WorkflowError("INVALID_METADATA", "Agent setup cannot change cwd");
     if (!root.availableModels?.has(modelCapability(setup.sessionInput.model)) && root.availableModels !== undefined) throw new WorkflowError("UNKNOWN_MODEL", "Agent setup selected an unavailable model");
-    // A custom tool must not reintroduce, by name, a root tool the prepared policy left out (excludeTools, parent ceilings, selectors).
-    const shadowed = (setup.sessionInput.customTools ?? []).map(({ name }) => name).find((name) => root.tools.has(name) && !resolved.tools.includes(name));
-    if (shadowed) throw new WorkflowError("UNKNOWN_TOOL", `Custom tool reintroduces a tool outside the prepared agent policy: ${shadowed}`);
+    const configuredResultTool = setup.sessionInput.resultTool;
+    const resultToolReplaced = configuredResultTool !== resultTool || configuredResultTool?.name !== resultToolName;
     // Like Pi's excludeTools, own and inherited exclusions also remove custom tools of those names, including ones setup hooks
     // add, before materialization. A name that matches no root or custom tool excludes nothing and only warns. The names are
     // the frozen configuration's, so re-evaluated options of a later turn, retry or resume cannot change them.
@@ -1037,6 +1051,10 @@ async function prepareAgentSetup(root: AgentExecutionRoot, transport: AgentTrans
       setup.sessionInput.tools = selectResourcesByLayers(resourceSelectorLayers(policy.selectorSources, "tools"), setup.sessionInput.tools);
       if (policy.projectTrusted !== resourcePolicyCeiling.projectTrusted) policy.capabilities = await authorizedResources({ ...root, projectTrusted: policy.projectTrusted }, cwd, options);
     }
+    // A custom tool must not reintroduce, by name, a root tool the effective policy left out.
+    const shadowed = [...(setup.sessionInput.customTools ?? []), ...(configuredResultTool && resultToolReplaced ? [configuredResultTool] : [])].map(({ name }) => name).find((name) => root.tools.has(name) && !setup.sessionInput.tools.includes(name));
+    if (shadowed) throw new WorkflowError("UNKNOWN_TOOL", `Custom tool reintroduces a tool outside the prepared agent policy: ${shadowed}`);
+    if (resultToolReplaced) throw new WorkflowError("INVALID_METADATA", "Agent setup cannot replace the workflow_result tool");
     if (!setup.sessionInput.tools.includes("agent")) setup.sessionInput.customTools = setup.sessionInput.customTools?.filter(({ name }) => name !== "agent" && name !== "get_subagent_result" && name !== "steer_subagent") ?? [];
 
   } catch (error) {
@@ -1123,6 +1141,10 @@ export class WorkflowAgentExecutor {
     if (typeof original.model === "string" && this.root.blockedAliases?.has(original.model.split(":")[0] ?? "")) throw new WorkflowError("UNKNOWN_MODEL", `Unknown model alias ${original.model} resolved to ${this.root.blockedAliasTargets?.[original.model.split(":")[0] ?? ""] ?? "an unavailable target"}`);
     for (const hook of hooks) { if (signal.aborted) throw new WorkflowError("CANCELLED", "Agent preparation cancelled"); await hook.prepare(configuration, context); }
     if (signal.aborted) throw new WorkflowError("CANCELLED", "Agent preparation cancelled");
+    if (original.role === "researcher") {
+      configuration.tools.push(...RESEARCHER_TOOLS);
+      configuration.extensions.push(RESEARCHER_EXTENSION);
+    }
     const { model: preparedModel, ...preparedOptions } = configuration;
     validateAgentOptions(preparedOptions);
     if (preparedModel !== undefined && (typeof preparedModel !== "string" || !preparedModel.trim())) throw new WorkflowError("INVALID_METADATA", "Prepared agent model must be a non-empty string");
@@ -1452,6 +1474,7 @@ type ScheduledNode = {
   resolveCompletion: () => void;
   task: () => Promise<void>;
   restored: boolean;
+  settling?: boolean;
   //NOTE: attempt narrowing is ephemeral; the persisted logical configuration remains unchanged.
   attemptCapabilities?: AgentPreparationContext["capabilities"];
   attemptProjectTrusted?: boolean;
@@ -1529,7 +1552,7 @@ export class FairAgentScheduler {
   async setConfiguration(agentId: string, configuration: PreparedAgentConfiguration): Promise<void> {
     const node = this.#node(agentId);
     node.options = Object.freeze({ ...node.options, configuration: deepFreeze(structuredClone(configuration)), tools: Object.freeze([...configuration.tools]) });
-    this.#persist(node.runId);
+    void this.#persist(node.runId);
     await this.flush(node.runId);
   }
   setAttemptCapabilities(agentId: string, capabilities: AgentPreparationContext["capabilities"], projectTrusted: boolean): void {
@@ -1540,7 +1563,7 @@ export class FairAgentScheduler {
   setExtensionSettings(agentId: string, settings: Readonly<WorkflowExtensionSettings>): void {
     const node = this.#node(agentId);
     node.options = Object.freeze({ ...node.options, extensionSettings: deepFreeze(structuredClone(settings)) });
-    this.#persist(node.runId);
+    void this.#persist(node.runId);
   }
 
   spawn(runId: string, prompt: string, options: ScheduledAgentOptions, parentId?: string): { id: string; result: Promise<ScheduledAgentResult> } {
@@ -1548,6 +1571,7 @@ export class FairAgentScheduler {
     if (!run) throw new WorkflowError("INTERNAL_ERROR", `Unknown scheduler run: ${runId}`);
     const parent = parentId ? this.#nodes.get(parentId) : undefined;
     if (parentId && (!parent || parent.runId !== runId)) throw new WorkflowError("UNKNOWN_AGENT", "Parent agent is not owned by this run");
+    if (parent && (parent.settling === true || this.#cancelledOrSettled(parent))) throw new WorkflowError("AGENT_FAILED", "Parent agent is not running");
     const effective = this.#inherit(run, parent, options);
     const id = `${runId}:${String(++this.#nextId)}`;
     const tuiIndex = ++run.nextIndex;
@@ -1559,17 +1583,17 @@ export class FairAgentScheduler {
     node.task = async () => {
       if (node.controller.signal.aborted) { this.#releaseAdmission(node); this.#release(node.runId); return; }
       node.state = "running";
-      this.#persist(runId);
+      void this.#persist(runId);
       try {
         const value = await this.runner({ id, runId, tuiIndex, ...(parentId ? { parentId } : {}), prompt, options: node.options, signal: node.controller.signal, setSteer: (handler) => { node.steer = handler; } });
-        this.#settle(node, { id, ok: true, value });
+        await this.#settle(node, { id, ok: true, value });
       } catch (error) {
-        this.#settle(node, { id, ok: false, error: { code: scheduledErrorCode(error, node.controller.signal.aborted), message: errorText(error) } });
+        await this.#settle(node, { id, ok: false, error: { code: scheduledErrorCode(error, node.controller.signal.aborted), message: errorText(error) } });
       }
     };
     this.#nodes.set(id, node);
     parent?.children.add(id);
-    this.#persist(runId);
+    void this.#persist(runId);
     this.#enqueue(runId, node, () => { void node.task(); });
     return { id, result: promise };
   }
@@ -1590,16 +1614,28 @@ export class FairAgentScheduler {
       // A queued collection may resume after the parent was cancelled or settled; it must not touch parent state or permits.
       if (this.#cancelledOrSettled(parent)) throw new WorkflowError("CANCELLED", "Parent agent cancelled");
       parent.state = "waiting_for_child";
-      this.#persist(parent.runId);
-      this.#release(parent.runId);
+      void this.#persist(parent.runId);
+      if (!parent.restored) this.#release(parent.runId);
       const outcome = await childPromise;
-      await new Promise<void>((resolve) => { this.#enqueue(parent.runId, undefined, () => { resolve(); }); });
-      if (this.#cancelledOrSettled(parent)) { this.#release(parent.runId); throw new WorkflowError("CANCELLED", "Parent agent cancelled"); }
+      if (this.#cancelledOrSettled(parent)) throw new WorkflowError("CANCELLED", "Parent agent cancelled");
+      if (!parent.restored) {
+        const acquired = await new Promise<boolean>((resolve) => {
+          const onAbort = (): void => { resolve(false); };
+          parent.controller.signal.addEventListener("abort", onAbort, { once: true });
+          this.#enqueue(parent.runId, undefined, () => {
+            parent.controller.signal.removeEventListener("abort", onAbort);
+            if (this.#cancelledOrSettled(parent)) { this.#release(parent.runId); resolve(false); return; }
+            resolve(true);
+          });
+        });
+        if (!acquired) throw new WorkflowError("CANCELLED", "Parent agent cancelled");
+      }
+      if (this.#cancelledOrSettled(parent)) { if (!parent.restored) this.#release(parent.runId); throw new WorkflowError("CANCELLED", "Parent agent cancelled"); }
       parent.state = "running";
       child.collected = true;
       child.collecting = false;
       this.releaseResult(child.id);
-      this.#persist(parent.runId);
+      void this.#persist(parent.runId);
       return outcome;
     } catch (error) {
       child.collecting = false;
@@ -1630,12 +1666,12 @@ export class FairAgentScheduler {
   }
   retry(id: string): void {
     const node = this.#node(id);
-    if (node.state === "running") { node.state = "retrying"; this.#persist(node.runId); }
+    if (node.state === "running") { node.state = "retrying"; void this.#persist(node.runId); }
   }
 
   attemptStarted(id: string): void {
     const node = this.#node(id);
-    if (node.state === "retrying") { node.state = "running"; this.#persist(node.runId); }
+    if (node.state === "retrying") { node.state = "running"; void this.#persist(node.runId); }
   }
 
   async cancelRun(runId: string): Promise<void> {
@@ -1651,10 +1687,11 @@ export class FairAgentScheduler {
     const run = this.#runs.get(runId);
     if (!run) return;
     const nodes = [...this.#nodes.values()].filter((node) => node.runId === runId);
-    if (run.active > 0 || nodes.some(({ state }) => !SETTLED_AGENT_STATES.has(state))) throw new WorkflowError("INTERNAL_ERROR", `Cannot remove active scheduler run: ${runId}`);
+    if (run.active > 0 || nodes.some(({ state, settling }) => settling === true || !SETTLED_AGENT_STATES.has(state))) throw new WorkflowError("INTERNAL_ERROR", `Cannot remove active scheduler run: ${runId}`);
     for (const node of nodes) this.#releaseAdmission(node);
     for (const { id } of nodes) this.#nodes.delete(id);
     this.#runs.delete(runId);
+    this.#clearAdmissionRetryIfIdle();
     const index = this.#runOrder.indexOf(runId);
     if (index >= 0) {
       this.#runOrder.splice(index, 1);
@@ -1705,8 +1742,26 @@ export class FairAgentScheduler {
   restoreRun(runId: string, limit: number, ownership: readonly OwnershipRecord[], beforeLaunch?: () => void, extensionSettings?: Readonly<WorkflowExtensionSettings>): void {
     this.addRun(runId, limit, beforeLaunch, extensionSettings);
     const run = this.#runs.get(runId) as ScheduledRun;
+    const ids = new Set(ownership.map(({ id }) => id));
+    const parentById = new Map(ownership.map(({ id, parentId }) => [id, parentId]));
     for (const record of ownership) {
       if (record.id.split(":").slice(0, -1).join(":") !== runId) throw new WorkflowError("RESUME_INCOMPATIBLE", `Persisted agent belongs to another run: ${record.id}`);
+      if (record.parentId !== undefined && (record.parentId === record.id || record.parentId.split(":").slice(0, -1).join(":") !== runId || !ids.has(record.parentId))) throw new WorkflowError("RESUME_INCOMPATIBLE", `Persisted agent parent is not owned by this run: ${record.parentId}`);
+    }
+    const visited = new Set<string>();
+    for (const record of ownership) {
+      const path = new Set<string>();
+      let current = record.id;
+      while (!visited.has(current)) {
+        if (path.has(current)) throw new WorkflowError("RESUME_INCOMPATIBLE", `Persisted agent ownership cycle includes: ${current}`);
+        path.add(current);
+        const parentId = parentById.get(current);
+        if (parentId === undefined) break;
+        current = parentId;
+      }
+      for (const id of path) visited.add(id);
+    }
+    for (const record of ownership) {
       let resolveResult: (result: ScheduledAgentResult) => void = () => undefined;
       const promise = new Promise<ScheduledAgentResult>((resolve) => { resolveResult = resolve; });
       let resolveCompletion: () => void = () => undefined;
@@ -1769,6 +1824,7 @@ export class FairAgentScheduler {
       if (!selected) return;
       const run = this.#runs.get(selected) as ScheduledRun;
       const item = run.queue.shift() as { node?: ScheduledNode; start: () => void };
+      if (item.node && this.#cancelledOrSettled(item.node)) continue;
       if (item.node) {
         // Check-and-reserve is one synchronous step here, before beforeLaunch/start: no await
         // between the admission decision and the reservation, so parallel spawns cannot both
@@ -1794,7 +1850,7 @@ export class FairAgentScheduler {
             continue;
           }
           if (verdict.decision === "reject") {
-            this.#settle(item.node, { id: item.node.id, ok: false, error: { code: "ADMISSION_REJECTED", message: `admission-rejected: ${verdict.reason}` } });
+            void this.#settle(item.node, { id: item.node.id, ok: false, error: { code: "ADMISSION_REJECTED", message: `admission-rejected: ${verdict.reason}` } });
             continue;
           }
           if (verdict.reservation) {
@@ -1806,7 +1862,7 @@ export class FairAgentScheduler {
           }
         }
         try { run.beforeLaunch?.(); }
-        catch (error) { this.#releaseAdmission(item.node); this.#settle(item.node, { id: item.node.id, ok: false, error: { code: scheduledErrorCode(error, item.node.controller.signal.aborted), message: errorText(error) } }); continue; }
+        catch (error) { this.#releaseAdmission(item.node); void this.#settle(item.node, { id: item.node.id, ok: false, error: { code: scheduledErrorCode(error, item.node.controller.signal.aborted), message: errorText(error) } }); continue; }
       }
       run.active += 1; this.#active += 1; item.start();
     }
@@ -1816,6 +1872,15 @@ export class FairAgentScheduler {
     // Not unref'd: a deferred node is pending work the loop must keep alive to re-evaluate.
     if (this.#admissionRetryTimer) return;
     this.#admissionRetryTimer = setTimeout(() => { this.#admissionRetryTimer = undefined; this.#dispatch(); }, Math.max(0, delayMs));
+  }
+
+  #clearAdmissionRetryIfIdle(): void {
+    if (!this.#admissionRetryTimer) return;
+    for (const run of this.#runs.values()) {
+      if (run.queue.some(({ node }) => node !== undefined && node.admissionDeferred === true && !this.#cancelledOrSettled(node))) return;
+    }
+    clearTimeout(this.#admissionRetryTimer);
+    this.#admissionRetryTimer = undefined;
   }
 
   #releaseAdmission(node: ScheduledNode): void {
@@ -1828,26 +1893,42 @@ export class FairAgentScheduler {
     if (run && run.active > 0) { run.active -= 1; this.#active -= 1; this.#dispatch(); }
   }
 
-  #settle(node: ScheduledNode, result: ScheduledAgentResult): void {
-    if (SETTLED_AGENT_STATES.has(node.state)) return;
+  async #settle(node: ScheduledNode, result: ScheduledAgentResult): Promise<void> {
+    if (SETTLED_AGENT_STATES.has(node.state) || node.settling) return;
+    node.settling = true;
     this.#releaseAdmission(node);
-    const heldPermit = node.state === "running" || node.state === "retrying";
-    node.state = result.ok ? "completed" : result.error.code === "CANCELLED" ? "cancelled" : "failed";
+    const heldPermit = !node.restored && (node.state === "running" || node.state === "retrying");
+    await this.#persistence;
+    const uncollectedChildren = [...node.children].map((childId) => this.#nodes.get(childId)).filter((child): child is ScheduledNode => child !== undefined && !child.collected);
+    for (const child of uncollectedChildren) this.#cancelTree(child);
+    await Promise.all(uncollectedChildren.map(({ completion }) => completion));
+    const terminalResult: ScheduledAgentResult = result.ok && this.#cancelledOrSettled(node) ? { id: node.id, ok: false, error: { code: "CANCELLED", message: "Agent cancelled" } } : result;
+    const priorPersistenceError = this.#persistenceErrors.get(node.runId);
+    if (priorPersistenceError !== undefined) node.state = "failed";
+    else node.state = terminalResult.ok ? "completed" : terminalResult.error.code === "CANCELLED" ? "cancelled" : "failed";
     Reflect.deleteProperty(node, "steer");
-    this.#persist(node.runId);
+    const persistenceError = await this.#persist(node.runId);
+    const deliveryError = persistenceError ?? this.#persistenceErrors.get(node.runId);
+    const delivered = deliveryError === undefined ? terminalResult : { id: node.id, ok: false as const, error: { code: "INTERNAL_ERROR", message: `Agent ownership persistence failed: ${errorText(deliveryError)}` } };
+    if (deliveryError !== undefined && node.state === "completed") {
+      node.state = "failed";
+      await this.#persist(node.runId);
+    }
     if (heldPermit) this.#release(node.runId);
-    for (const childId of node.children) { const child = this.#nodes.get(childId); if (child && !child.collected) this.#cancelTree(child); }
     const resolve = node.resolve;
     node.resolve = undefined;
-    resolve?.(result);
+    resolve?.(delivered);
     node.resolveCompletion();
+    node.settling = false;
+    this.#clearAdmissionRetryIfIdle();
   }
 
   #cancelTree(node: ScheduledNode): void {
     if (SETTLED_AGENT_STATES.has(node.state)) return;
     node.controller.abort();
     for (const childId of node.children) { const child = this.#nodes.get(childId); if (child) this.#cancelTree(child); }
-    if (node.state === "queued" || node.restored) this.#settle(node, { id: node.id, ok: false, error: { code: "CANCELLED", message: "Agent cancelled" } });
+    this.#clearAdmissionRetryIfIdle();
+    if (node.state === "queued" || node.restored) void this.#settle(node, { id: node.id, ok: false, error: { code: "CANCELLED", message: "Agent cancelled" } });
   }
 
   #cancelledOrSettled(node: ScheduledNode): boolean { return node.controller.signal.aborted || SETTLED_AGENT_STATES.has(node.state); }
@@ -1858,12 +1939,15 @@ export class FairAgentScheduler {
     return node;
   }
 
-  #persist(runId: string): void {
-    if (!this.writeOwnership) return;
+  #persist(runId: string): Promise<Error | undefined> {
+    if (!this.writeOwnership) return Promise.resolve(undefined);
     const ownership = this.snapshot().filter(({ id }) => id.startsWith(`${runId}:`));
-    // An ownership write is scheduled, never awaited: the rejection handler must be attached here,
-    // or a failed write becomes an unhandled rejection that terminates the host process. flush() is
-    // the one place that observes it, so the failure is reported instead of discarded.
-    this.#persistence = this.#persistence.then(() => this.writeOwnership?.(runId, ownership)).then(() => undefined, (error: unknown) => { if (!this.#persistenceErrors.has(runId)) this.#persistenceErrors.set(runId, error instanceof Error ? error : new WorkflowError("INTERNAL_ERROR", String(error))); });
+    const persistence = this.#persistence.then(() => this.writeOwnership?.(runId, ownership)).then(() => undefined, (error: unknown) => {
+      const failure = error instanceof Error ? error : new WorkflowError("INTERNAL_ERROR", String(error));
+      if (!this.#persistenceErrors.has(runId)) this.#persistenceErrors.set(runId, failure);
+      return failure;
+    });
+    this.#persistence = persistence.then(() => undefined);
+    return persistence;
   }
 }

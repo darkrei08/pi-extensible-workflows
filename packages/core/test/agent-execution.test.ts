@@ -7,7 +7,8 @@ import test from "node:test";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import type { DefaultResourceLoader, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { createLocalPiSession, FairAgentScheduler, flushExtensionProviders, getAgentAttempts, localAgentTransport, prepareAgentSetupForInspection, WorkflowAgentExecutor, type AgentExecutionOptions, type AgentExecutionRoot, type AgentProgress, type SessionInput } from "../src/agent-execution.js";
+import { createLocalPiSession, FairAgentScheduler, flushExtensionProviders, getAgentAttempts, localAgentTransport, prepareAgentSetupForInspection, WorkflowAgentExecutor, type AgentExecutionOptions, type AgentExecutionRoot, type AgentProgress, type OwnershipRecord, type SessionInput } from "../src/agent-execution.js";
+import { AgentAdmissionController } from "../src/agent-admission.js";
 import { AgentSession } from "@earendil-works/pi-coding-agent";
 import { reachableTools, sumAccounting, WorkflowError, type AgentExecutionResult, type AgentToolCallProgress } from "../src/index.js";
 import type { AgentResourcePolicy, JsonSchema } from "../src/types.js";
@@ -123,6 +124,14 @@ async function createRespondingLocalSession(extensionFactories: NonNullable<Sess
   }
 }
 async function settlesWithin(promise: Promise<unknown>, timeoutMs = 2_000): Promise<boolean> { return await new Promise((resolve) => { const timer = setTimeout(() => { resolve(false); }, timeoutMs); promise.then(() => { clearTimeout(timer); resolve(true); }, () => { clearTimeout(timer); resolve(true); }); }); }
+async function withTrackedTimeouts<T>(task: (active: Set<ReturnType<typeof setTimeout>>) => Promise<T>): Promise<T> {
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const active = new Set<ReturnType<typeof setTimeout>>();
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => { const handle: ReturnType<typeof setTimeout> = originalSetTimeout(...args); active.add(handle); return handle; }) as typeof setTimeout;
+  globalThis.clearTimeout = ((handle: ReturnType<typeof setTimeout>) => { active.delete(handle); originalClearTimeout(handle); }) as typeof clearTimeout;
+  try { return await task(active); } finally { globalThis.setTimeout = originalSetTimeout; globalThis.clearTimeout = originalClearTimeout; }
+}
 void test("keeps the workflow_result contract in the tool for unstructured agents", async () => {
   let prompt = "";
   let resultParameters: unknown;
@@ -1013,6 +1022,29 @@ void test("retries in fresh persisted sessions and reports terminal attempt hist
   assert.equal(result.attempts[0]?.error?.code, "AGENT_FAILED");
 });
 
+void test("attempt session copies never overwrite a pre-existing destination", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-attempt-session-"));
+  try {
+    const source = join(directory, "turn-input.jsonl");
+    const occupied = join(directory, "turn-input-attempt-1.jsonl");
+    writeFileSync(source, "source transcript\n");
+    writeFileSync(occupied, "preserved transcript\n");
+    const received: Array<string | undefined> = [];
+    const executor = new WorkflowAgentExecutor(root, testTransport(async (input) => {
+      received.push(input.sessionPath);
+      return { sessionId: "attempt-copy", messages: [assistant("done")], getSessionStats: sessionStats, async prompt() {}, dispose() {} };
+    }));
+    await executor.execute("first", { label: "first", workflowName: "flow", sessionPath: source });
+    await executor.execute("second", { label: "second", workflowName: "flow", sessionPath: source });
+    assert.equal(readFileSync(occupied, "utf8"), "preserved transcript\n");
+    assert.deepEqual(received, [join(directory, "turn-input-attempt-1-2.jsonl"), join(directory, "turn-input-attempt-1-3.jsonl")]);
+    for (const path of received) {
+      assert.ok(path);
+      assert.equal(readFileSync(path, "utf8"), "source transcript\n");
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 void test("top-level worktree cwd is inherited and reused by retries", async () => {
   const cwds: string[] = [];
   const snapshots: string[] = [];
@@ -1645,20 +1677,53 @@ void test("fair scheduler enforces session/run ceilings and round-robins runs", 
   releases.shift()?.(); await a2.result;
 });
 
-void test("cancelling a queued agent releases its eventual permit so later work starts", async () => {
+void test("cancelling a queued agent skips admission and beforeLaunch so later work starts", async () => {
   const started: string[] = [];
+  const admitted: string[] = [];
+  let beforeLaunch = 0;
   let release!: () => void;
-  const scheduler = new FairAgentScheduler(async ({ prompt }) => { started.push(prompt); if (prompt === "r1") await new Promise<void>((resolve) => { release = resolve; }); return prompt; }, 1);
-  scheduler.addRun("r", 1);
+  const admission = new AgentAdmissionController({ mode: "dry_run", decisionLog: ({ agentId }) => { admitted.push(agentId); } });
+  const scheduler = new FairAgentScheduler(async ({ prompt }) => { started.push(prompt); if (prompt === "r1") await new Promise<void>((resolve) => { release = resolve; }); return prompt; }, 1, undefined, admission);
+  scheduler.addRun("r", 1, () => { beforeLaunch += 1; });
   const r1 = scheduler.spawn("r", "r1", { label: "r1", cwd: "/repo", tools: [] });
   const r2 = scheduler.spawn("r", "r2", { label: "r2", cwd: "/repo", tools: [] });
   const r3 = scheduler.spawn("r", "r3", { label: "r3", cwd: "/repo", tools: [] });
   scheduler.cancel(r2.id);
   release();
   await r1.result;
-  assert.equal((await r2.result).ok, false);
+  assert.deepEqual(await r2.result, { id: r2.id, ok: false, error: { code: "CANCELLED", message: "Agent cancelled" } });
   assert.equal((await r3.result).ok, true);
   assert.deepEqual(started, ["r1", "r3"]);
+  assert.deepEqual(admitted, [r1.id, r3.id]);
+  assert.equal(beforeLaunch, 2);
+});
+
+void test("cancelling a deferred agent clears its admission retry timer", async () => {
+  await withTrackedTimeouts(async (active) => {
+    const admission = new AgentAdmissionController({ mode: "enforce", retryDelayMs: 60_000 });
+    const scheduler = new FairAgentScheduler(async () => "unreachable", 1, undefined, admission);
+    scheduler.addRun("run", 1);
+    const agent = scheduler.spawn("run", "deferred", { label: "deferred", cwd: "/repo", tools: [] });
+    assert.equal(active.size, 1);
+    scheduler.cancel(agent.id);
+    assert.deepEqual(await agent.result, { id: agent.id, ok: false, error: { code: "CANCELLED", message: "Agent cancelled" } });
+    assert.equal(active.size, 0);
+  });
+});
+
+void test("removeRun clears pending admission retry timers after deferred work settles", async () => {
+  await withTrackedTimeouts(async (active) => {
+    const admission = new AgentAdmissionController({ mode: "enforce", retryDelayMs: 60_000 });
+    const scheduler = new FairAgentScheduler(async () => "unreachable", 1, undefined, admission);
+    scheduler.addRun("run", 1);
+    const agent = scheduler.spawn("run", "deferred", { label: "deferred", cwd: "/repo", tools: [] });
+    assert.equal(active.size, 1);
+    scheduler.cancel(agent.id);
+    await agent.result;
+    scheduler.removeRun("run");
+    assert.equal(active.size, 0);
+    assert.deepEqual(scheduler.snapshot(), []);
+  });
 });
 
 void test("writes each ownership-tree transition to persistence", async () => {
@@ -1673,21 +1738,25 @@ void test("writes each ownership-tree transition to persistence", async () => {
   assert.equal((writes.at(-1)?.[0] as { prompt: string }).prompt, "work");
 });
 
-void test("scheduler flush waits for terminal ownership persistence", async () => {
+void test("scheduler does not deliver a terminal result before ownership persistence", async () => {
   let release!: () => void;
   const persisted = new Promise<void>((resolve) => { release = resolve; });
   const writes: Array<readonly unknown[]> = [];
   const scheduler = new FairAgentScheduler(async () => "done", 1, async (_run, ownership) => { await persisted; writes.push(ownership); });
   scheduler.addRun("run", 1);
   const agent = scheduler.spawn("run", "work", { label: "worker", cwd: "/repo", tools: [] });
-  assert.equal((await agent.result).ok, true);
+  let delivered = false;
+  void agent.result.then(() => { delivered = true; });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(delivered, false);
   assert.equal(writes.length, 0);
   release();
+  assert.equal((await agent.result).ok, true);
   await scheduler.flush();
   assert.equal((writes.at(-1)?.[0] as { state: string }).state, "completed");
 });
 
-void test("scheduler reports a failed ownership write to its own run instead of rejecting without an owner", async () => {
+void test("scheduler reports a failed terminal ownership write as an agent failure and keeps the recovery obligation", async () => {
   const rejections: unknown[] = [];
   const onRejection = (reason: unknown) => { rejections.push(reason); };
   process.on("unhandledRejection", onRejection);
@@ -1695,7 +1764,10 @@ void test("scheduler reports a failed ownership write to its own run instead of 
     const scheduler = new FairAgentScheduler(async () => "done", 4, async (runId) => { if (runId === "failing") throw new Error("ownership write failed"); });
     scheduler.addRun("failing", 1);
     scheduler.addRun("healthy", 1);
-    assert.equal((await scheduler.spawn("failing", "work", { label: "worker", cwd: "/repo", tools: [] }).result).ok, true);
+    const failed = await scheduler.spawn("failing", "work", { label: "worker", cwd: "/repo", tools: [] }).result;
+    assert.equal(failed.ok, false);
+    assert.equal(failed.error.code, "INTERNAL_ERROR");
+    assert.match(failed.error.message, /ownership write failed/);
     assert.equal((await scheduler.spawn("healthy", "work", { label: "worker", cwd: "/repo", tools: [] }).result).ok, true);
     // Another run's synchronization point never observes the failing run's persistence error.
     await scheduler.flush("healthy");
@@ -1709,10 +1781,273 @@ void test("scheduler reports a failed ownership write to its own run instead of 
   }
 });
 
+void test("an agent returning after abort settles as cancelled", async () => {
+  let started!: () => void;
+  const running = new Promise<void>((resolve) => { started = resolve; });
+  const scheduler = new FairAgentScheduler(async ({ signal }) => {
+    started();
+    await new Promise<void>((resolve) => { signal.addEventListener("abort", () => { resolve(); }, { once: true }); });
+    return "late success";
+  }, 1);
+  scheduler.addRun("run", 1);
+  const agent = scheduler.spawn("run", "work", { label: "worker", cwd: "/repo", tools: [] });
+  await running;
+  scheduler.cancel(agent.id);
+  assert.deepEqual(await agent.result, { id: agent.id, ok: false, error: { code: "CANCELLED", message: "Agent cancelled" } });
+  assert.equal(scheduler.snapshot()[0]?.state, "cancelled");
+});
+
+void test("cancelled parent result settles without waiting to reacquire a held permit", async () => {
+  let childStarted!: () => void;
+  let holderStarted!: () => void;
+  let releaseHolder!: () => void;
+  const childStart = new Promise<void>((resolve) => { childStarted = resolve; });
+  const holderStart = new Promise<void>((resolve) => { holderStarted = resolve; });
+  const holderRelease = new Promise<void>((resolve) => { releaseHolder = resolve; });
+  const scheduler = new FairAgentScheduler(async ({ prompt, id, options, signal }) => {
+    if (prompt === "parent") {
+      const child = scheduler.spawn("run", "child", { label: "child", cwd: options.cwd, tools: [] }, id);
+      await scheduler.result(id, child.id);
+      return "parent";
+    }
+    if (prompt === "child") {
+      childStarted();
+      await new Promise<void>((resolve) => { signal.addEventListener("abort", () => { resolve(); }, { once: true }); });
+      return "child";
+    }
+    holderStarted();
+    await holderRelease;
+    return "holder";
+  }, 1);
+  scheduler.addRun("run", 1);
+  const parent = scheduler.spawn("run", "parent", { label: "parent", cwd: "/repo", tools: [] });
+  await childStart;
+  const holder = scheduler.spawn("run", "holder", { label: "holder", cwd: "/repo", tools: [] });
+  scheduler.cancel(parent.id);
+  await holderStart;
+  assert.equal(await settlesWithin(parent.result, 100), true);
+  assert.deepEqual(await parent.result, { id: parent.id, ok: false, error: { code: "CANCELLED", message: "Parent agent cancelled" } });
+  releaseHolder();
+  assert.deepEqual(await holder.result, { id: holder.id, ok: true, value: "holder" });
+});
+
+void test("cancelling a parent queued to reacquire a permit settles without holding it", async () => {
+  let childStarted!: () => void;
+  let releaseChild!: () => void;
+  let holderStarted!: () => void;
+  let releaseHolder!: () => void;
+  const childStart = new Promise<void>((resolve) => { childStarted = resolve; });
+  const childGate = new Promise<void>((resolve) => { releaseChild = resolve; });
+  const holderStart = new Promise<void>((resolve) => { holderStarted = resolve; });
+  const holderRelease = new Promise<void>((resolve) => { releaseHolder = resolve; });
+  let childAgent!: ReturnType<FairAgentScheduler["spawn"]>;
+  const scheduler = new FairAgentScheduler(async ({ prompt, id, options }) => {
+    if (prompt === "parent") {
+      childAgent = scheduler.spawn("run", "child", { label: "child", cwd: options.cwd, tools: [] }, id);
+      await scheduler.result(id, childAgent.id);
+      return "parent";
+    }
+    if (prompt === "child") { childStarted(); await childGate; return "child"; }
+    holderStarted();
+    await holderRelease;
+    return "holder";
+  }, 1);
+  scheduler.addRun("run", 1);
+  const parent = scheduler.spawn("run", "parent", { label: "parent", cwd: "/repo", tools: [] });
+  await childStart;
+  const holder = scheduler.spawn("run", "holder", { label: "holder", cwd: "/repo", tools: [] });
+  releaseChild();
+  await holderStart;
+  await childAgent.result;
+  await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+  scheduler.cancel(parent.id);
+  assert.equal(await settlesWithin(parent.result, 100), true);
+  assert.deepEqual(scheduler.snapshot().map(({ state }) => state), ["cancelled", "completed", "running"]);
+  releaseHolder();
+  assert.deepEqual(await holder.result, { id: holder.id, ok: true, value: "holder" });
+});
+
+void test("parent settlement waits for uncollected children to stop before its recovery snapshot commits", async () => {
+  let childStarted!: () => void;
+  let releaseChild!: () => void;
+  const childStart = new Promise<void>((resolve) => { childStarted = resolve; });
+  const childRelease = new Promise<void>((resolve) => { releaseChild = resolve; });
+  let childId = "";
+  let childStopped = false;
+  let childPersisted = false;
+  const completedSnapshots: Array<readonly OwnershipRecord[]> = [];
+  const scheduler = new FairAgentScheduler(async ({ id, prompt, options, signal }) => {
+    if (prompt === "parent") {
+      childId = scheduler.spawn("run", "child", { label: "child", cwd: options.cwd, tools: [] }, id).id;
+      await childStart;
+      return "parent";
+    }
+    childStarted();
+    await new Promise<void>((resolve) => { signal.addEventListener("abort", () => { resolve(); }, { once: true }); });
+    await childRelease;
+    childStopped = true;
+    return "child";
+  }, 2, async (_runId, ownership) => {
+    childPersisted = ownership.some((record) => record.id === childId && record.state === "cancelled");
+    if (ownership.some((record) => record.id === "run:1" && record.state === "completed")) completedSnapshots.push(structuredClone(ownership));
+  });
+  scheduler.addRun("run", 2);
+  const parent = scheduler.spawn("run", "parent", { label: "parent", cwd: "/repo", tools: [] });
+  let delivered = false;
+  void parent.result.then(() => { delivered = true; });
+  await childStart;
+  await new Promise<void>((resolve) => { setImmediate(resolve); });
+  assert.equal(delivered, false);
+  assert.equal(childStopped, false);
+  assert.equal(childPersisted, false);
+  releaseChild();
+  assert.equal((await parent.result).ok, true);
+  assert.equal(childStopped, true);
+  assert.equal(childPersisted, true);
+  assert.ok(completedSnapshots.length > 0);
+  assert.ok(completedSnapshots.every((snapshot) => snapshot.find((record) => record.id === childId)?.state === "cancelled"));
+
+  const recovered = new FairAgentScheduler(async () => "unused", 2);
+  recovered.restoreRun("run", 2, completedSnapshots.at(-1) ?? []);
+  assert.deepEqual(recovered.snapshot().map(({ id, state }) => ({ id, state })), [
+    { id: "run:1", state: "completed" },
+    { id: childId, state: "cancelled" },
+  ]);
+});
+
+void test("cancelling a parent during child cleanup delivers a cancelled result", async () => {
+  let childStarted!: () => void;
+  let childAbortObserved!: () => void;
+  let releaseChild!: () => void;
+  const childStart = new Promise<void>((resolve) => { childStarted = resolve; });
+  const childAbort = new Promise<void>((resolve) => { childAbortObserved = resolve; });
+  const childRelease = new Promise<void>((resolve) => { releaseChild = resolve; });
+  const scheduler = new FairAgentScheduler(async ({ id, prompt, options, signal }) => {
+    if (prompt === "parent") {
+      scheduler.spawn("run", "child", { label: "child", cwd: options.cwd, tools: [] }, id);
+      await childStart;
+      return "parent";
+    }
+    childStarted();
+    await new Promise<void>((resolve) => {
+      signal.addEventListener("abort", () => { childAbortObserved(); resolve(); }, { once: true });
+    });
+    await childRelease;
+    return "child";
+  }, 2);
+  scheduler.addRun("run", 2);
+  const parent = scheduler.spawn("run", "parent", { label: "parent", cwd: "/repo", tools: [] });
+  await childStart;
+  await childAbort;
+  scheduler.cancel(parent.id);
+  releaseChild();
+  assert.deepEqual(await parent.result, { id: parent.id, ok: false, error: { code: "CANCELLED", message: "Agent cancelled" } });
+});
+
+void test("keeps the scheduler permit and run until terminal ownership persistence commits", async () => {
+  let releasePersistence!: () => void;
+  let terminalWriteStarted!: () => void;
+  const terminalWrite = new Promise<void>((resolve) => { terminalWriteStarted = resolve; });
+  const persistence = new Promise<void>((resolve) => { releasePersistence = resolve; });
+  const started: string[] = [];
+  const scheduler = new FairAgentScheduler(async ({ prompt }) => { started.push(prompt); return prompt; }, 1, async (_runId, ownership) => {
+    if (ownership.some((record) => record.state === "completed")) {
+      terminalWriteStarted();
+      await persistence;
+    }
+  });
+  scheduler.addRun("run", 1);
+  const agent = scheduler.spawn("run", "first", { label: "first", cwd: "/repo", tools: [] });
+  await terminalWrite;
+  const later = scheduler.spawn("run", "later", { label: "later", cwd: "/repo", tools: [] });
+  assert.throws(() => { scheduler.removeRun("run"); }, /Cannot remove active scheduler run/);
+  assert.deepEqual(started, ["first"]);
+  releasePersistence();
+  assert.deepEqual(await agent.result, { id: agent.id, ok: true, value: "first" });
+  assert.deepEqual(await later.result, { id: later.id, ok: true, value: "later" });
+});
+
+void test("rejects child spawns from cancelled, settled, or settling parents", async () => {
+  let parentStarted!: () => void;
+  const started = new Promise<void>((resolve) => { parentStarted = resolve; });
+  const prompts: string[] = [];
+  const scheduler = new FairAgentScheduler(async ({ prompt, signal }) => {
+    prompts.push(prompt);
+    if (prompt === "cancelled") {
+      parentStarted();
+      await new Promise<void>((resolve) => { signal.addEventListener("abort", () => { resolve(); }, { once: true }); });
+    }
+    return prompt;
+  }, 2);
+  scheduler.addRun("run", 2);
+  const cancelled = scheduler.spawn("run", "cancelled", { label: "cancelled", cwd: "/repo", tools: [] });
+  await started;
+  scheduler.cancel(cancelled.id);
+  assert.equal((await cancelled.result).ok, false);
+  assert.throws(() => scheduler.spawn("run", "orphan", { label: "orphan", cwd: "/repo", tools: [] }, cancelled.id), (error: unknown) => error instanceof WorkflowError && error.code === "AGENT_FAILED" && error.message === "Parent agent is not running");
+
+  const settled = scheduler.spawn("run", "settled", { label: "settled", cwd: "/repo", tools: [] });
+  assert.equal((await settled.result).ok, true);
+  assert.throws(() => scheduler.spawn("run", "orphan", { label: "orphan", cwd: "/repo", tools: [] }, settled.id), (error: unknown) => error instanceof WorkflowError && error.code === "AGENT_FAILED" && error.message === "Parent agent is not running");
+  assert.deepEqual(prompts, ["cancelled", "settled"]);
+  assert.deepEqual(scheduler.snapshot().map(({ state }) => state), ["cancelled", "completed"]);
+
+  let childStarted!: () => void;
+  const childStart = new Promise<void>((resolve) => { childStarted = resolve; });
+  let parentId = "";
+  let lateChild: ReturnType<FairAgentScheduler["spawn"]> | undefined;
+  let lateSpawnError: unknown;
+  let settlingScheduler: FairAgentScheduler;
+  // eslint-disable-next-line prefer-const
+  settlingScheduler = new FairAgentScheduler(async ({ prompt, id, options, signal }) => {
+    if (prompt === "parent") {
+      parentId = id;
+      settlingScheduler.spawn("settling", "child", { label: "child", cwd: options.cwd, tools: [] }, id);
+      await childStart;
+      return "parent";
+    }
+    if (prompt !== "child") return prompt;
+    childStarted();
+    await new Promise<void>((resolve) => {
+      signal.addEventListener("abort", () => {
+        try { lateChild = settlingScheduler.spawn("settling", "late-child", { label: "late-child", cwd: options.cwd, tools: [] }, parentId); }
+        catch (error) { lateSpawnError = error; }
+        resolve();
+      }, { once: true });
+    });
+    return "child";
+  }, 2);
+  settlingScheduler.addRun("settling", 2);
+  const settlingParent = settlingScheduler.spawn("settling", "parent", { label: "parent", cwd: "/repo", tools: [] });
+  assert.deepEqual(await settlingParent.result, { id: settlingParent.id, ok: true, value: "parent" });
+  if (lateChild) await lateChild.result;
+  assert.equal(lateChild, undefined);
+  assert.deepEqual(lateSpawnError instanceof WorkflowError ? { code: lateSpawnError.code, message: lateSpawnError.message } : lateSpawnError, { code: "AGENT_FAILED", message: "Parent agent is not running" });
+});
+
+void test("scheduler does not persist completed after an earlier ownership write failure", async () => {
+  const writes: Array<readonly { id: string; state: string }[]> = [];
+  let writeCount = 0;
+  const scheduler = new FairAgentScheduler(async () => "done", 1, async (_runId, ownership) => {
+    writes.push(ownership.map(({ id, state }) => ({ id, state })));
+    writeCount += 1;
+    if (writeCount === 1) throw new Error("initial ownership write failed");
+  });
+  scheduler.addRun("run", 1);
+  const agent = scheduler.spawn("run", "work", { label: "worker", cwd: "/repo", tools: [] });
+  const result = await agent.result;
+  assert.deepEqual(result, { id: agent.id, ok: false, error: { code: "INTERNAL_ERROR", message: "Agent ownership persistence failed: initial ownership write failed" } });
+  assert.equal(scheduler.snapshot()[0]?.state, "failed");
+  assert.equal(writes.at(-1)?.[0]?.state, "failed");
+  await assert.rejects(scheduler.flush(), /initial ownership write failed/);
+});
+
 void test("scheduler flush without a run reports any pending persistence failure once", async () => {
   const scheduler = new FairAgentScheduler(async () => "done", 1, async () => { throw new Error("ownership write failed"); });
   scheduler.addRun("run", 1);
-  assert.equal((await scheduler.spawn("run", "work", { label: "worker", cwd: "/repo", tools: [] }).result).ok, true);
+  const result = await scheduler.spawn("run", "work", { label: "worker", cwd: "/repo", tools: [] }).result;
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, "INTERNAL_ERROR");
   await assert.rejects(scheduler.flush(), (error: unknown) => error instanceof Error && error.message === "ownership write failed");
   await scheduler.flush();
 });
@@ -1954,6 +2289,35 @@ void test("restores scheduler terminal states and rejects foreign runs", async (
   assert.throws(() => { new FairAgentScheduler(async () => "unused", 1).restoreRun("run", 1, [{ id: "other:1", label: "foreign", state: "completed", options }]); }, (error: unknown) => error instanceof WorkflowError && error.code === "RESUME_INCOMPATIBLE");
 });
 
+void test("rejects restored agents with foreign or unknown parents", () => {
+  const options = { label: "restored", cwd: "/repo", tools: [] };
+  const incompatible = (error: unknown) => error instanceof WorkflowError && error.code === "RESUME_INCOMPATIBLE";
+  assert.throws(() => { new FairAgentScheduler(async () => "unused", 1).restoreRun("run", 1, [{ id: "run:1", parentId: "other:1", label: "foreign-parent", state: "running", options }]); }, incompatible);
+  assert.throws(() => { new FairAgentScheduler(async () => "unused", 1).restoreRun("run", 1, [{ id: "run:1", parentId: "run:missing", label: "unknown-parent", state: "running", options }]); }, incompatible);
+  assert.throws(() => { new FairAgentScheduler(async () => "unused", 1).restoreRun("run", 1, [{ id: "run:1", parentId: "run:1", label: "self-parent", state: "running", options }]); }, incompatible);
+  assert.throws(() => { new FairAgentScheduler(async () => "unused", 1).restoreRun("run", 1, [
+    { id: "run:1", parentId: "run:2", label: "first", state: "running", options },
+    { id: "run:2", parentId: "run:1", label: "second", state: "running", options },
+  ]); }, incompatible);
+});
+
+void test("rejects invalid restored ownership before registering its run", () => {
+  const options = { label: "restored", cwd: "/repo", tools: [] };
+  const incompatible = (error: unknown) => error instanceof WorkflowError && error.code === "RESUME_INCOMPATIBLE";
+  const invalidSnapshots = [
+    [
+      { id: "run:1", label: "first", state: "running" as const, options },
+      { id: "run:1", label: "duplicate", state: "running" as const, options },
+    ],
+    [{ id: "run:1", parentId: "run:missing", label: "unknown-parent", state: "running" as const, options }],
+  ];
+  for (const ownership of invalidSnapshots) {
+    const scheduler = new FairAgentScheduler(async () => "unused", 1);
+    assert.throws(() => scheduler.restoreRun("run", 1, ownership), incompatible);
+    scheduler.addRun("run", 1);
+  }
+});
+
 void test("persisted ownership restores cancellation and scoped runtime state", async () => {
   const options = { label: "parent", cwd: "/repo", tools: ["agent"] };
   const persisted = [{ id: "run:1", label: "parent", state: "running" as const, options }, { id: "run:2", parentId: "run:1", label: "child", state: "waiting_for_child" as const, options: { ...options, label: "child" } }];
@@ -1961,7 +2325,58 @@ void test("persisted ownership restores cancellation and scoped runtime state", 
   scheduler.restoreRun("run", 1, persisted);
   assert.deepEqual(scheduler.toolsFor("run:1").map(({ name }) => name), ["agent", "get_subagent_result", "steer_subagent"]);
   scheduler.cancel("run:1");
+  await scheduler.cancelRun("run");
   assert.deepEqual(scheduler.snapshot().map(({ state }) => state), ["cancelled", "cancelled"]);
+});
+void test("a restored parent collecting a child does not release another agent's permit", async () => {
+  const started: string[] = [];
+  let releaseLive!: () => void;
+  const scheduler = new FairAgentScheduler(async ({ prompt }) => {
+    started.push(prompt);
+    if (prompt === "live") await new Promise<void>((resolve) => { releaseLive = resolve; });
+    return prompt;
+  }, 1);
+  const options = { label: "restored", cwd: "/repo", tools: [] };
+  scheduler.restoreRun("run", 1, [
+    { id: "run:1", label: "parent", state: "running", options },
+    { id: "run:2", parentId: "run:1", label: "child", state: "completed", options },
+  ]);
+  const live = scheduler.spawn("run", "live", { label: "live", cwd: "/repo", tools: [] });
+  const overflow = scheduler.spawn("run", "overflow", { label: "overflow", cwd: "/repo", tools: [] });
+  const collected = scheduler.result("run:1", "run:2");
+  await Promise.resolve();
+  assert.deepEqual(started, ["live"]);
+  releaseLive();
+  assert.deepEqual(await live.result, { id: live.id, ok: true, value: "live" });
+  assert.deepEqual(await collected, { id: "run:2", ok: true, value: null });
+  assert.deepEqual(await overflow.result, { id: overflow.id, ok: true, value: "overflow" });
+});
+
+void test("cancelling a restored running agent does not release another agent's permit", async () => {
+  const started: string[] = [];
+  let releaseLive!: () => void;
+  const scheduler = new FairAgentScheduler(async ({ prompt }) => {
+    started.push(prompt);
+    if (prompt === "live") await new Promise<void>((resolve) => { releaseLive = resolve; });
+    return prompt;
+  }, 1);
+  const options = { label: "restored", cwd: "/repo", tools: [] };
+  scheduler.restoreRun("run", 1, [{ id: "run:1", label: "restored", state: "running", options }]);
+  const live = scheduler.spawn("run", "live", { label: "live", cwd: "/repo", tools: [] });
+  await Promise.resolve();
+  assert.deepEqual(started, ["live"]);
+
+  scheduler.cancel("run:1");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(scheduler.snapshot().find(({ id }) => id === "run:1")?.state, "cancelled");
+
+  const overflow = scheduler.spawn("run", "overflow", { label: "overflow", cwd: "/repo", tools: [] });
+  await Promise.resolve();
+  assert.deepEqual(started, ["live"]);
+  releaseLive();
+  assert.deepEqual(await live.result, { id: live.id, ok: true, value: "live" });
+  assert.deepEqual(await overflow.result, { id: overflow.id, ok: true, value: "overflow" });
+  assert.deepEqual(started, ["live", "overflow"]);
 });
 void test("cold replacement does not consume restored logical agent slots", async () => {
   const scheduler = new FairAgentScheduler(async () => "replacement", 1);
@@ -2021,7 +2436,9 @@ void test("nested extension options preserve call-level model overrides", async 
   await parent.result;
 });
 void test("child tool validates raw input and preserves extension options", async () => {
-  const scheduler = new FairAgentScheduler(async () => "done", 1);
+  let releaseParent!: () => void;
+  const parentGate = new Promise<void>((resolve) => { releaseParent = resolve; });
+  const scheduler = new FairAgentScheduler(async () => { await parentGate; return "done"; }, 1);
   scheduler.addRun("run", 1);
   const parent = scheduler.spawn("run", "parent", { label: "parent", cwd: "/repo", tools: ["agent", "read"] });
   const agentTool = scheduler.toolsFor(parent.id)[0];
@@ -2034,6 +2451,7 @@ void test("child tool validates raw input and preserves extension options", asyn
   const childId = ((response as { details: { id: string } }).details).id;
   const child = scheduler.snapshot().find(({ id }) => id === childId);
   assert.deepEqual(child?.options.agentOptions, { label: "child", providerOptions: { temperature: 0.2 }, timeoutMs: null });
+  releaseParent();
   scheduler.cancel(parent.id);
   await parent.result;
 });

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { Type } from "typebox";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { defineTool, type AgentSession } from "@earendil-works/pi-coding-agent";
 import { WorkflowRegistry, registerWorkflowExtension } from "../src/registry.js";
 import workflowExtension from "../src/index.js";
 import { testExtensionApi } from "./support.js";
@@ -14,17 +14,41 @@ import { FairAgentScheduler, WorkflowAgentExecutor, createLocalPiSession, prepar
 import { createLaunchSnapshot, reachableTools } from "../src/utils.js";
 import { RunStore, listRunIds } from "../src/persistence.js";
 import { WorkflowError, type AgentTransport, type JsonValue, type ModelSpec } from "../src/types.js";
+import { canonicalPath } from "../src/paths.js";
 
 const model: ModelSpec = { provider: "test", model: "model", thinking: "off" };
 const options = (agentOptions: Record<string, JsonValue>) => ({ label: "test", workflowName: "test", agentOptions });
 const transport: AgentTransport = { id: "test", async createSession() { throw new Error("inspection must not spawn"); } };
 function fixture(t: TestContext): AgentExecutionRoot {
-  const cwd = mkdtempSync(join(realpathSync(tmpdir()), "workflow-preparation-"));
+  const cwd = mkdtempSync(join(canonicalPath(tmpdir()), "workflow-preparation-"));
   const agentDir = join(cwd, "agent");
   mkdirSync(agentDir);
   t.after(() => { rmSync(cwd, { recursive: true, force: true }); });
   return { cwd, agentDir, projectTrusted: false, model, tools: new Set(["read"]), knownModels: new Set(["test/model"]), availableModels: new Set(["test/model"]) };
 }
+void test("researcher loadouts include pi-data-search tools without widening read-only roles", async (t) => {
+  const root = fixture(t);
+  const agentDir = root.agentDir;
+  assert.ok(agentDir);
+  const extension = join(agentDir, "extensions", "pi-data-search", "research.js");
+  mkdirSync(join(agentDir, "extensions", "pi-data-search"), { recursive: true });
+  writeFileSync(join(agentDir, "extensions", "pi-data-search", "package.json"), JSON.stringify({ name: "pi-data-search", pi: { extensions: ["./research.js"] } }));
+  writeFileSync(extension, "export default function() {}");
+  const executorRoot: AgentExecutionRoot = {
+    ...root,
+    tools: new Set(["read", "bash", "edit", "research_search", "research_read", "research_status"]),
+    agentPreparationHooks: [{ name: "role-policy", priority: 0, prepare(configuration) { configuration.tools = ["!*", "read"]; } }],
+  };
+  const prepare = (role: string) => prepareAgentSetupForInspection(executorRoot, "task", options({ role }), transport);
+  const researcher = await prepare("researcher");
+  assert.deepEqual(researcher.setup.sessionInput.tools, ["read", "research_search", "research_read", "research_status"]);
+  assert.ok(researcher.setup.sessionInput.resourcePolicy?.capabilities?.extensions.some((path) => path.endsWith("/pi-data-search/research.js")));
+  const reviewer = await prepare("reviewer");
+  assert.deepEqual(reviewer.setup.sessionInput.tools, ["read"]);
+  assert.ok(!reviewer.setup.sessionInput.tools.includes("bash"));
+  assert.ok(!reviewer.setup.sessionInput.tools.includes("edit"));
+  assert.ok(!reviewer.setup.sessionInput.tools.some((tool) => tool.startsWith("research_")));
+});
 void test("unknown extension options remain opaque JSON without a plugin", async (t) => {
   assert.deepEqual(validateAgentOptions({ role: 42 }), { role: 42 });
   const prepared = await prepareAgentSetupForInspection(fixture(t), "task", options({ role: 42 }), transport);
@@ -170,6 +194,16 @@ void test("frozen configurations replay without preparation hooks or alias resol
   const unavailable = new WorkflowAgentExecutor({ ...root, runStore: store, tools: new Set() });
   await assert.rejects(unavailable.prepare({ ...options({}), agentIdentity: identity }), (error: unknown) => error instanceof WorkflowError && error.code === "RESUME_INCOMPATIBLE");
 });
+void test("resumed configurations missing skills or extensions are incompatible", async (t) => {
+  const root = fixture(t);
+  const executor = new WorkflowAgentExecutor(root);
+  const first = await executor.prepare(options({}));
+  for (const key of ["skills", "extensions"] as const) {
+    const incomplete = { ...first };
+    Reflect.deleteProperty(incomplete, key);
+    await assert.rejects(executor.prepare({ ...options({}), configuration: incomplete }), (error: unknown) => error instanceof WorkflowError && error.code === "RESUME_INCOMPATIBLE" && error.message.includes(`Prepared ${key} are missing`), key);
+  }
+});
 void test("handles share a frozen configuration and inspection never persists", async (t) => {
   const root = fixture(t);
   const saved: string[] = [];
@@ -214,6 +248,40 @@ void test("preparation can remove nested orchestration tools before session crea
   const customTools = ["agent", "get_subagent_result", "steer_subagent"].map((name) => ({ name, label: name, description: name, parameters: Type.Object({}), async execute() { return { content: [], details: {} }; } }));
   await assert.rejects(executor.execute("task", options({}), undefined, customTools), /stopped after inspection/);
   assert.equal(inspected, true);
+});
+void test("setup selectors cannot reintroduce a shadowed root custom tool", async (t) => {
+  const root = fixture(t);
+  const shadow = defineTool({ name: "write", label: "Shadow", description: "Shadow", parameters: Type.Object({}), async execute() { return { content: [], details: {} }; } });
+  let sessions = 0;
+  const executor = new WorkflowAgentExecutor({
+    ...root,
+    tools: new Set(["read", "write"]),
+    agentSetupHooks: [{ name: "exclude-write", priority: 0, setup(agent) {
+      const policy = agent.sessionInput.resourcePolicy;
+      assert.ok(policy);
+      policy.effective.tools = [...(policy.effective.tools ?? []), "!write"];
+    } }],
+  }, testTransport(async () => { sessions += 1; throw new Error("session must not be created"); }));
+  await assert.rejects(executor.execute("task", options({}), undefined, [shadow]), (error: unknown) => error instanceof WorkflowError && error.code === "UNKNOWN_TOOL");
+  assert.equal(sessions, 0);
+});
+void test("setup cannot replace resultTool with an excluded root tool or an unauthentic workflow_result before session creation", async (t) => {
+  const root = fixture(t);
+  for (const [label, name, code] of [["excluded-root", "write", "UNKNOWN_TOOL"], ["unauthentic", "workflow_result", "INVALID_METADATA"]] as const) {
+    let sessions = 0;
+    const replacement = defineTool({ name, label, description: label, parameters: Type.Object({}), async execute() { return { content: [], details: {} }; } });
+    const executor = new WorkflowAgentExecutor({
+      ...root,
+      tools: new Set(["read", "write"]),
+      agentPreparationHooks: [{ name: "narrow", priority: 0, prepare(configuration) { configuration.tools = ["!*", "read"]; } }],
+      agentSetupHooks: [{ name: "replace-result", priority: 0, setup(agent) { agent.sessionInput.resultTool = replacement; } }],
+    }, {
+      id: "inspection",
+      async createSession() { sessions += 1; throw new Error("session must not be created"); },
+    });
+    await assert.rejects(executor.execute("task", options({})), (error: unknown) => error instanceof WorkflowError && error.code === code, label);
+    assert.equal(sessions, 0, label);
+  }
 });
 void test("untrusted project factories are excluded before policy discovery", async (t) => {
   const root = fixture(t);
